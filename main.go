@@ -148,6 +148,7 @@ func main() {
 	if dbErr != nil {
 		log.Fatalf("init db: %v", dbErr)
 	}
+	defer database.Close()
 
 	var rawMgr manager.VMManager
 	switch conf.VirtType {
@@ -254,6 +255,20 @@ func main() {
 
 	// 纯用户态 WireGuard 绑定：恢复已启用的隧道，失败的由内部循环持续重试
 	wg := wgbind.New(context.Background(), svc, database)
+	if incusManager, ok := rawMgr.(*incus.Manager); ok {
+		incusManager.OnDeleted = func(ctx context.Context, vmID string) {
+			_ = database.DeleteTraffic(vmID)
+			pf.DeleteVM(ctx, vmID)
+			wg.DeleteVM(vmID)
+		}
+		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				incusManager.ReconcileDeletions(context.Background())
+			}
+		}()
+	}
 	wg.Restore()
 
 	// VM 创建后自动添加一条随机端口 → 22 的 SSH 转发
@@ -783,7 +798,7 @@ func (a *Agent) handleCommand(stream agent.AgentGateway_ConnectClient, env *agen
 		}
 	case *agent.PlatformEnvelope_DeleteVm:
 		err = a.mgr.DeleteVM(ctx, p.DeleteVm.VmId)
-		if err == nil {
+		if err == nil && a.config.VirtType != "incus" {
 			// DeleteVM already removes VMConfig from DB; clean up ancillary records here.
 			_ = a.db.DeleteTraffic(p.DeleteVm.VmId)
 			a.pf.DeleteVM(ctx, p.DeleteVm.VmId)

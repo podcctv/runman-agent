@@ -62,6 +62,7 @@ type Server struct {
 	version      string
 	updater      *updater.Service
 	webAuth      *webAuthenticator
+	incusDelete  bool
 
 	monitorHst map[string][]vmListItem
 	monitorMu  sync.RWMutex
@@ -77,16 +78,17 @@ func NewServer(database *db.DB, mgr manager.VMManager, hostMon *monitor.HostMoni
 	}
 
 	return &Server{
-		db:         database,
-		cfg:        cfg,
-		mgr:        mgr,
-		cloudHVMgr: cloudHVMgr,
-		hostMon:    hostMon,
-		pf:         pf,
-		wg:         wg,
-		agent:      agent,
-		version:    version,
-		updater:    upd,
+		db:          database,
+		cfg:         cfg,
+		mgr:         mgr,
+		cloudHVMgr:  cloudHVMgr,
+		hostMon:     hostMon,
+		pf:          pf,
+		wg:          wg,
+		agent:       agent,
+		version:     version,
+		updater:     upd,
+		incusDelete: cfg.Get().VirtType == "incus",
 		webAuth: newWebAuthenticator(func() (string, string) {
 			conf := cfg.Get()
 			return conf.WebUser, conf.WebPassHash
@@ -885,10 +887,12 @@ func (s *Server) handleDeleteVM(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, err, 500)
 		return
 	}
-	// 与 gRPC 删除路径保持一致：清理该 VM 的端口转发规则及 IP 限制覆盖
-	s.pf.DeleteVM(r.Context(), vmID)
-	s.wg.DeleteVM(vmID)
-	_ = s.db.DeleteVMConfig(vmID)
+	if !s.incusDelete {
+		// Incus performs this cleanup while the instance name is still reserved.
+		s.pf.DeleteVM(r.Context(), vmID)
+		s.wg.DeleteVM(vmID)
+		_ = s.db.DeleteVMConfig(vmID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

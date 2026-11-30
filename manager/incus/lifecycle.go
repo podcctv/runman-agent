@@ -46,12 +46,12 @@ func changeInstanceState(ctx context.Context, name string, request api.InstanceS
 	if err := checkLifecycleOperations(client, name); err != nil {
 		return err
 	}
-	if request.Action == "stop" {
-		instance, _, err := client.GetInstance(name)
+	if request.Action == "stop" || request.Action == "restart" {
+		status, err := verifiedLifecycleState(client, name)
 		if err != nil {
-			return fmt.Errorf("read Incus instance %s before stop: %w", name, err)
+			return fmt.Errorf("verify Incus instance %s before %s: %w", name, request.Action, err)
 		}
-		if instance.StatusCode == api.Stopped {
+		if request.Action == "stop" && status == api.Stopped {
 			return nil
 		}
 	}
@@ -78,14 +78,40 @@ func removeInstance(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("read Incus instance %s before delete: %w", name, err)
 	}
-	if instance.StatusCode != api.Stopped {
-		if err := submitInstanceState(client, name, stopRequest(true)); err != nil {
+	generation, err := removalGeneration(instance)
+	if err != nil {
+		return err
+	}
+	status, err := verifiedLifecycleState(client, name)
+	if err != nil {
+		return fmt.Errorf("verify Incus instance %s before delete: %w", name, err)
+	}
+	if (instance.StatusCode == api.Stopped) != (status == api.Stopped) {
+		return fmt.Errorf("Incus instance %s changed between inventory and detailed state (%s vs %s); deletion deferred",
+			name, instance.StatusCode, status)
+	}
+	if status != api.Stopped {
+		if err := submitInstanceState(client, name, stopRequest(false)); err != nil {
 			return err
 		}
 		// Check again because an external caller could have started an
 		// operation while we were waiting for the stop to complete.
 		if err := checkLifecycleOperations(client, name); err != nil {
 			return err
+		}
+		instance, _, err = client.GetInstance(name)
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read Incus instance %s after stop: %w", name, err)
+		}
+		current, err := removalGeneration(instance)
+		if err != nil {
+			return err
+		}
+		if current != generation || instance.StatusCode != api.Stopped {
+			return fmt.Errorf("Incus instance %s changed during stop; deletion deferred", name)
 		}
 	}
 
@@ -97,6 +123,27 @@ func removeInstance(ctx context.Context, name string) error {
 		return fmt.Errorf("submit Incus delete for %s: %w", name, err)
 	}
 	return waitLifecycleOperation(client, op.Get().ID, name, "delete")
+}
+
+func verifiedLifecycleState(client incus.InstanceServer, name string) (api.StatusCode, error) {
+	// Basic instance inventory can report RUNNING while LXC cannot resolve
+	// the init PID. Only the detailed state can establish a stop target.
+	state, _, err := client.GetInstanceState(name)
+	if err != nil {
+		return 0, fmt.Errorf("read detailed state: %w", err)
+	}
+	switch state.StatusCode {
+	case api.Stopped:
+		if state.Pid <= 0 {
+			return api.Stopped, nil
+		}
+	case api.Running, api.Ready, api.Frozen:
+		if state.Pid > 1 {
+			return state.StatusCode, nil
+		}
+	}
+	return 0, fmt.Errorf("runtime state is unverified (%s, PID %d); inspect Incus before retrying",
+		state.StatusCode, state.Pid)
 }
 
 func submitInstanceState(client incus.InstanceServer, name string, request api.InstanceStatePut) error {

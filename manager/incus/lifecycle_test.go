@@ -18,6 +18,47 @@ type lifecycleTestClient struct {
 	listErr    error
 	result     *api.Operation
 	waitErr    error
+	state      *api.InstanceState
+	stateErr   error
+}
+
+func (c lifecycleTestClient) GetInstanceState(string) (*api.InstanceState, string, error) {
+	return c.state, "", c.stateErr
+}
+
+func TestVerifiedLifecycleState(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status api.StatusCode
+		pid    int64
+		valid  bool
+	}{
+		{"running container", api.Running, 1234, true},
+		{"frozen container", api.Frozen, 1234, true},
+		{"stopped container", api.Stopped, 0, true},
+		{"stopped with a live PID", api.Stopped, 1234, false},
+		{"running without a PID", api.Running, -1, false},
+		{"PID is host init", api.Running, 1, false},
+		{"error state", api.Error, 0, false},
+		{"stop in progress", api.Stopping, 1234, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := lifecycleTestClient{state: &api.InstanceState{StatusCode: test.status, Pid: test.pid}}
+			status, err := verifiedLifecycleState(client, "test")
+			if test.valid && (err != nil || status != test.status) {
+				t.Fatalf("expected status %v, got %v, %v", test.status, status, err)
+			}
+			if !test.valid && err == nil {
+				t.Fatalf("unexpectedly accepted status %v, PID %d", test.status, test.pid)
+			}
+		})
+	}
+
+	errInvalidPID := errors.New("Invalid PID -1")
+	_, err := verifiedLifecycleState(lifecycleTestClient{stateErr: errInvalidPID}, "test")
+	if !errors.Is(err, errInvalidPID) {
+		t.Fatalf("expected invalid PID error, got %v", err)
+	}
 }
 
 func (c lifecycleTestClient) GetOperations() ([]api.Operation, error) {

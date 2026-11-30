@@ -5,8 +5,10 @@ package incus
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
+	"net/http"
 	"net/netip"
 	"runtime"
 	"strings"
@@ -53,9 +55,14 @@ type Manager struct {
 	bannerPreset string
 	bannerText   string
 	// 纯 IPv6 容器开关：开启后容器不分配 IPv4，仅配置静态 IPv6
-	ipv6Only bool
-	buildMu  sync.Mutex
-	mu       sync.Mutex // 全局锁，确保同一时间只有一个 VM 操作
+	ipv6Only      bool
+	buildMu       sync.Mutex
+	mu            sync.Mutex // Serializes creation and inventory maintenance.
+	instanceLocks [256]sync.Mutex
+
+	// OnDeleted removes traffic and network state while the instance name is
+	// still reserved, including when the original request has already returned.
+	OnDeleted func(context.Context, string)
 }
 
 func New(database *db.DB, ipv6Mode, ipv6Subnet, ipv6Addr, ipv6Iface, bannerPreset, bannerText string, ipv6Alloc int, alpineBase string, ipv6Only bool, imageMirror string) (*Manager, error) {
@@ -87,39 +94,82 @@ func New(database *db.DB, ipv6Mode, ipv6Subnet, ipv6Addr, ipv6Iface, bannerPrese
 	}, nil
 }
 
-// --- 导出方法（带全局锁） ---
+func (m *Manager) instanceLock(name string) *sync.Mutex {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(name))
+	return &m.instanceLocks[hash.Sum32()%uint32(len(m.instanceLocks))]
+}
+
+func (m *Manager) checkPendingRemoval(name string) error {
+	task, err := m.db.GetIncusRemoval(name)
+	if err != nil {
+		return fmt.Errorf("read Incus deletion task for %s: %w", name, err)
+	}
+	if task != nil {
+		return fmt.Errorf("Incus instance %s has a pending deletion (%s, operation %q)", name, task.Phase, task.OperationID)
+	}
+	return nil
+}
 
 func (m *Manager) CreateVM(ctx context.Context, req *agent.CmdCreateVM) error {
+	lock := m.instanceLock(req.VmId)
+	lock.Lock()
+	defer lock.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.checkPendingRemoval(req.VmId); err != nil {
+		return err
+	}
+	if err := checkInstanceNameAvailable(ctx, req.VmId); err != nil {
+		return err
+	}
 	return m.createVM(ctx, req)
 }
 
 func (m *Manager) DeleteVM(ctx context.Context, vmID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.deleteVM(ctx, vmID)
+	lock := m.instanceLock(vmID)
+	lock.Lock()
+	defer lock.Unlock()
+	return m.runRemoval(ctx, vmID, false, false)
 }
 
 func (m *Manager) StartVM(ctx context.Context, vmID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	lock := m.instanceLock(vmID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := m.checkPendingRemoval(vmID); err != nil {
+		return err
+	}
 	return m.startVM(ctx, vmID)
 }
 
 func (m *Manager) StopVM(ctx context.Context, vmID string, force bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	lock := m.instanceLock(vmID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := m.checkPendingRemoval(vmID); err != nil {
+		return err
+	}
 	return m.stopVM(ctx, vmID, force)
 }
 
 func (m *Manager) RestartVM(ctx context.Context, vmID string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	lock := m.instanceLock(vmID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := m.checkPendingRemoval(vmID); err != nil {
+		return err
+	}
 	return m.restartVM(ctx, vmID)
 }
 
 func (m *Manager) ReinstallVM(ctx context.Context, req *agent.CmdReinstallVM) error {
+	lock := m.instanceLock(req.VmId)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := m.runRemoval(ctx, req.VmId, false, true); err != nil {
+		return fmt.Errorf("clean up previous instance: %w", err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -146,11 +196,6 @@ func (m *Manager) createVM(ctx context.Context, req *agent.CmdCreateVM) error {
 	}
 	if req.DiskGb < 1 {
 		req.DiskGb = 1
-	}
-
-	// 0. 清理同名旧实例（如果存在）
-	if err := m.deleteVM(ctx, req.VmId); err != nil {
-		return fmt.Errorf("clean up previous instance: %w", err)
 	}
 
 	// 1. 分配索引
@@ -1142,10 +1187,19 @@ func (m *Manager) AttachTTY(ctx context.Context, vmID string, stdin io.Reader, s
 }
 
 func (m *Manager) Cleanup(ctx context.Context) error {
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		return nil
+	}
 	defer m.mu.Unlock()
 
-	instances, err := m.client.GetInstances(api.InstanceTypeAny)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client, err := connectLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Disconnect()
+	instances, err := client.GetInstances(api.InstanceTypeAny)
 	if err != nil {
 		return err
 	}
@@ -1166,50 +1220,31 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 		live[inst.Name] = true
 	}
 
-	// 统计平台管理的 Incus 实例数（排除构建器）
-	var managedCount int
 	for _, inst := range instances {
-		if !strings.HasPrefix(inst.Name, "builder-") {
-			managedCount++
-		}
-	}
-	// 安全检查：DB 为空但 Incus 有实例，放弃本次清理。
-	if len(configs) == 0 && managedCount > 0 {
-		log.Printf("[Incus] Cleanup: DB has 0 configs but %d instances exist, skipping to avoid false deletions", managedCount)
-		// Still prune forwarding records whose guest is absent from both
-		// inventories. The live guests that caused this safety guard stay intact.
-		return m.cleanupOrphanPortForwards(registered, live)
-	}
-
-	for _, inst := range instances {
-		// 跳过已登记的
-		if registered[inst.Name] {
-			continue
-		}
-		// 跳过镜像构建器
-		if strings.HasPrefix(inst.Name, "builder-") {
-			continue
-		}
-
-		// 判定为幽灵实例，直接删除
-		log.Printf("[Incus] Found ghost instance %s, deleting...", inst.Name)
-		if err := m.deleteVM(ctx, inst.Name); err != nil {
-			log.Printf("[Incus] Cleanup: failed to delete ghost instance %s: %v", inst.Name, err)
+		if !registered[inst.Name] && !strings.HasPrefix(inst.Name, "builder-") {
+			log.Printf("[Incus] Unregistered instance %s (%s); existing instance retained", inst.Name, inst.Status)
 		}
 	}
 
-	// A container may already have been removed outside the Agent, or the
-	// ghost deletion above may have completed. Drop only its now-unreachable
-	// forwarding rows; keep rows for registered VMs and any still-live guest.
-	instances, err = m.client.GetInstances(api.InstanceTypeAny)
-	if err != nil {
-		return fmt.Errorf("list Incus instances after ghost cleanup: %w", err)
-	}
-	live = make(map[string]bool, len(instances))
-	for _, inst := range instances {
-		live[inst.Name] = true
-	}
 	return m.cleanupOrphanPortForwards(registered, live)
+}
+
+func checkInstanceNameAvailable(ctx context.Context, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	client, err := connectLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Disconnect()
+	_, _, err = client.GetInstance(name)
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check Incus instance name %s: %w", name, err)
+	}
+	return fmt.Errorf("Incus instance %s already exists; explicit reinstall is required to replace it", name)
 }
 
 func (m *Manager) cleanupOrphanPortForwards(registered, live map[string]bool) error {

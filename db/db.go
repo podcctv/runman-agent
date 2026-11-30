@@ -140,11 +140,19 @@ func Init(path string) (*DB, error) {
 		sqlDB.SetMaxOpenConns(1)
 	}
 
-	if err := db.AutoMigrate(&Traffic{}, &VMConfig{}, &PodmanVMConfig{}, &CloudHVVMConfig{}, &IncusVMConfig{}, &PortForward{}, &VMIPLimit{}, &WGBinding{}, &System{}); err != nil {
+	if err := db.AutoMigrate(&Traffic{}, &VMConfig{}, &PodmanVMConfig{}, &CloudHVVMConfig{}, &IncusVMConfig{}, &IncusRemoval{}, &PortForward{}, &VMIPLimit{}, &WGBinding{}, &System{}); err != nil {
 		return nil, fmt.Errorf("automigrate: %w", err)
 	}
 
 	return &DB{orm: db}, nil
+}
+
+func (d *DB) Close() error {
+	conn, err := d.orm.DB()
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }
 
 // System 元数据
