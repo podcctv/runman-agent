@@ -770,10 +770,19 @@ func (m *Manager) ensureReadyImage(ctx context.Context, baseAlias, readyAlias, d
 		pkgCron = "cronie"
 	}
 
-	aptConfig := ""
-	if distro != "alpine" {
-		aptConfig = "- [ sh, -c, \"echo 'Acquire::ForceIPv4 \\\"true\\\";' > /etc/apt/apt.conf.d/99force-ipv4\" ]\n  - apt-get update"
-	}
+	packageConfig := fmt.Sprintf(`packages:
+  - bash
+  - wget
+  - curl
+  - %s
+  - sshpass
+  - sudo
+  - %s
+  - lsof
+  - iptables
+  - dos2unix
+`, pkgSSH, pkgCron)
+	packageSetup := "- [ sh, -c, \"echo 'Acquire::ForceIPv4 \\\"true\\\";' > /etc/apt/apt.conf.d/99force-ipv4\" ]\n  - apt-get update"
 
 	// packages 模块失败（网络未就绪/源故障）不会阻止 runcmd，因此 runcmd 里
 	// 带重试兜底安装，且 build_done 必须在确认 sshd 和包更新成功后才落盘，
@@ -782,6 +791,15 @@ func (m *Manager) ensureReadyImage(ctx context.Context, baseAlias, readyAlias, d
 	retryCmd := fmt.Sprintf("for i in $(seq 1 30); do command -v sshd >/dev/null 2>&1 && break; %s; sleep 5; done", installCmd)
 	buildDoneCmd := "if command -v sshd >/dev/null 2>&1; then touch /root/build_done; else touch /root/build_failed; fi"
 	if distro == "alpine" {
+		// OpenRC may leave networking stopped even when cloud-init writes a
+		// DHCP configuration. Start it after that configuration is in place,
+		// before doing any package operations in this builder.
+		packageConfig = ""
+		packageSetup = `- |
+    if ! timeout -k 5 30 rc-service networking start; then
+      echo network > /root/build_failed
+      exit 1
+    fi`
 		const packageUpdateMarker = "/root/.runman-apk-upgrade-ok"
 		versionCheckCmd := fmt.Sprintf("test $(awk '/^P:openssh-server$/ { wanted=1; next } wanted && /^V:/ { print substr($0,3); exit } wanted && /^[A-Z]:/ { wanted=0 }' /lib/apk/db/installed) = %s", alpineOpenSSHFixedVersion)
 		installCmd = fmt.Sprintf("rm -f %s && apk upgrade -U -a && apk add --no-cache bash wget curl %s sshpass sudo %s lsof iptables dos2unix && touch %s", packageUpdateMarker, pkgSSH, pkgCron, packageUpdateMarker)
@@ -794,18 +812,7 @@ ssh_pwauth: true
 manage_resolv_conf: true
 resolv_conf:
   nameservers: ['1.1.1.1', '8.8.8.8']
-packages:
-  - bash
-  - wget
-  - curl
-  - %s
-  - sshpass
-  - sudo
-  - %s
-  - lsof
-  - iptables
-  - dos2unix
-runcmd:
+%sruncmd:
   %s
   - [ sh, -c, %s ]
   - mkdir -p /etc/ssh/sshd_config.d
@@ -815,7 +822,7 @@ runcmd:
   - [ sh, -c, "systemctl enable ssh 2>/dev/null || rc-update add sshd default 2>/dev/null || true" ]
   - [ sh, -c, "systemctl enable %s 2>/dev/null || rc-update add %s default 2>/dev/null || true" ]
   - [ sh, -c, %s ]
-`, pkgSSH, pkgCron, aptConfig, strconv.Quote(retryCmd), pkgCron, pkgCron, strconv.Quote(buildDoneCmd))
+`, packageConfig, packageSetup, strconv.Quote(retryCmd), pkgCron, pkgCron, strconv.Quote(buildDoneCmd))
 
 	var builderSource api.InstanceSource
 	if baseIsLocal {

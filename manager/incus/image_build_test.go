@@ -91,12 +91,13 @@ func TestImageLookupFailureDoesNotStartBuilder(t *testing.T) {
 
 type builderMarkerClient struct {
 	incus.InstanceServer
-	marker string
+	marker  string
+	content string
 }
 
 func (c builderMarkerClient) GetInstanceFile(_, path string) (io.ReadCloser, *incus.InstanceFileResponse, error) {
 	if path == c.marker {
-		return io.NopCloser(strings.NewReader("")), nil, nil
+		return io.NopCloser(strings.NewReader(c.content)), nil, nil
 	}
 	return nil, nil, api.StatusErrorf(http.StatusNotFound, "missing marker")
 }
@@ -105,6 +106,10 @@ func TestBuilderReadinessRecognizesFailureAndCancellation(t *testing.T) {
 	failure := builderMarkerClient{marker: "/root/build_failed"}
 	if err := waitForBuilderPackages(context.Background(), failure, "builder-test"); err == nil || !strings.Contains(err.Error(), "failed package installation") {
 		t.Fatalf("expected immediate build failure, got %v", err)
+	}
+	failure.content = "network\n"
+	if err := waitForBuilderPackages(context.Background(), failure, "builder-test"); err == nil || !strings.Contains(err.Error(), "could not start Alpine networking") {
+		t.Fatalf("expected a distinct networking failure, got %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -221,7 +226,7 @@ func TestConcurrentIncusCreatesReserveDifferentIPs(t *testing.T) {
 type provisioningTestClient struct {
 	incus.InstanceServer
 	ctx            context.Context
-	builderStarted chan<- string
+	builderStarted chan<- api.InstancesPost
 	guestRequest   chan<- api.InstancesPost
 }
 
@@ -244,7 +249,7 @@ func (c provisioningTestClient) GetImageAlias(name string) (*api.ImageAliasesEnt
 
 func (c provisioningTestClient) CreateInstance(request api.InstancesPost) (incus.Operation, error) {
 	if strings.HasPrefix(request.Name, "builder-") {
-		c.builderStarted <- request.Name
+		c.builderStarted <- request
 		<-c.ctx.Done()
 		return nil, c.ctx.Err()
 	}
@@ -278,7 +283,7 @@ func TestCreateVMFromReadyImageWhileAnotherBuilderIsStalled(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	builderStarted := make(chan string, 1)
+	builderStarted := make(chan api.InstancesPost, 1)
 	guestRequest := make(chan api.InstancesPost, 1)
 	m := Manager{
 		db: database,
@@ -293,11 +298,17 @@ func TestCreateVMFromReadyImageWhileAnotherBuilderIsStalled(t *testing.T) {
 	go func() {
 		coldResult <- m.CreateVM(coldCtx, &agent.CmdCreateVM{VmId: "cold-alpine", OsImage: "alpine"})
 	}()
-	var builderName string
+	var builder api.InstancesPost
 	select {
-	case builderName = <-builderStarted:
+	case builder = <-builderStarted:
 	case <-time.After(3 * time.Second):
 		t.Fatal("cold builder did not enter Incus creation")
+	}
+	userData := builder.Config["cloud-init.user-data"]
+	networkSetup := strings.Index(userData, "timeout -k 5 30 rc-service networking start")
+	packageInstall := strings.Index(userData, "apk upgrade -U -a")
+	if strings.Contains(userData, "\npackages:") || networkSetup < 0 || packageInstall < networkSetup {
+		t.Fatalf("Alpine builder must start networking before its first package operation:\n%s", userData)
 	}
 
 	hotResult := make(chan error, 1)
@@ -328,7 +339,7 @@ func TestCreateVMFromReadyImageWhileAnotherBuilderIsStalled(t *testing.T) {
 	cancelCold()
 	select {
 	case err := <-coldResult:
-		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), builderName) {
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), builder.Name) {
 			t.Fatalf("expected cancellation identifying the builder, got %v", err)
 		}
 	case <-time.After(3 * time.Second):

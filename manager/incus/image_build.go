@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http"
 	"runtime"
 	"strings"
@@ -177,9 +178,14 @@ func waitForBuilderPackages(ctx context.Context, client incus.InstanceServer, na
 		for _, marker := range []string{"/root/build_done", "/root/build_failed"} {
 			file, _, err := client.GetInstanceFile(name, marker)
 			if err == nil {
-				_ = file.Close()
 				if marker == "/root/build_done" {
+					_ = file.Close()
 					return nil
+				}
+				reason, _ := io.ReadAll(io.LimitReader(file, 32))
+				_ = file.Close()
+				if strings.TrimSpace(string(reason)) == "network" {
+					return fmt.Errorf("builder %s could not start Alpine networking before package installation", name)
 				}
 				return fmt.Errorf("builder %s failed package installation or OpenSSH validation", name)
 			}
