@@ -4,13 +4,13 @@ package incus
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"log"
 	"net/http"
 	"net/netip"
-	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	incus "github.com/lxc/incus/v6/client"
 	"github.com/lxc/incus/v6/shared/api"
+	"gorm.io/gorm"
 
 	"runman-agent/db"
 	"runman-agent/manager"
@@ -39,12 +40,13 @@ const (
 )
 
 type Manager struct {
-	client     incus.InstanceServer
-	db         *db.DB
-	ipv6Mode   string
-	ipv6Subnet string
-	ipv6Addr   string
-	ipv6Iface  string
+	client              incus.InstanceServer
+	connectProvisioning func(context.Context) (incus.InstanceServer, error)
+	db                  *db.DB
+	ipv6Mode            string
+	ipv6Subnet          string
+	ipv6Addr            string
+	ipv6Iface           string
 	// 每个容器分配的 IPv6 数量（非 /64 网段精细化分配，默认 1）
 	ipv6Alloc int
 	// 自定义 alpine 基础镜像别名（结合 podcctv/alpine-base 等定制镜像）
@@ -56,9 +58,10 @@ type Manager struct {
 	bannerText   string
 	// 纯 IPv6 容器开关：开启后容器不分配 IPv4，仅配置静态 IPv6
 	ipv6Only      bool
-	buildMu       sync.Mutex
-	mu            sync.Mutex // Serializes creation and inventory maintenance.
-	instanceLocks [256]sync.Mutex
+	imageBuilds   sync.Map
+	mu            sync.Mutex // Serializes IP reservations and inventory maintenance.
+	instanceMu    sync.Mutex
+	instanceLocks map[string]*instanceMutex
 
 	// OnDeleted removes traffic and network state while the instance name is
 	// still reserved, including when the original request has already returned.
@@ -79,25 +82,58 @@ func New(database *db.DB, ipv6Mode, ipv6Subnet, ipv6Addr, ipv6Iface, bannerPrese
 	}
 
 	return &Manager{
-		client:       c,
-		db:           database,
-		ipv6Mode:     ipv6Mode,
-		ipv6Subnet:   ipv6Subnet,
-		ipv6Addr:     ipv6Addr,
-		ipv6Iface:    ipv6Iface,
-		ipv6Alloc:    ipv6Alloc,
-		alpineBase:   alpineBase,
-		imageMirror:  imageMirror,
-		bannerPreset: bannerPreset,
-		bannerText:   bannerText,
-		ipv6Only:     ipv6Only,
+		client:              c,
+		connectProvisioning: connectLifecycle,
+		db:                  database,
+		ipv6Mode:            ipv6Mode,
+		ipv6Subnet:          ipv6Subnet,
+		ipv6Addr:            ipv6Addr,
+		ipv6Iface:           ipv6Iface,
+		ipv6Alloc:           ipv6Alloc,
+		alpineBase:          alpineBase,
+		imageMirror:         imageMirror,
+		bannerPreset:        bannerPreset,
+		bannerText:          bannerText,
+		ipv6Only:            ipv6Only,
 	}, nil
 }
 
-func (m *Manager) instanceLock(name string) *sync.Mutex {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(name))
-	return &m.instanceLocks[hash.Sum32()%uint32(len(m.instanceLocks))]
+type instanceMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (m *Manager) lockInstance(name string, wait bool) func() {
+	m.instanceMu.Lock()
+	if m.instanceLocks == nil {
+		m.instanceLocks = make(map[string]*instanceMutex)
+	}
+	entry := m.instanceLocks[name]
+	if entry == nil {
+		entry = &instanceMutex{}
+		m.instanceLocks[name] = entry
+	}
+	entry.refs++
+	m.instanceMu.Unlock()
+
+	release := func() {
+		m.instanceMu.Lock()
+		defer m.instanceMu.Unlock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.instanceLocks, name)
+		}
+	}
+	if wait {
+		entry.mu.Lock()
+	} else if !entry.mu.TryLock() {
+		release()
+		return nil
+	}
+	return func() {
+		entry.mu.Unlock()
+		release()
+	}
 }
 
 func (m *Manager) checkPendingRemoval(name string) error {
@@ -112,31 +148,33 @@ func (m *Manager) checkPendingRemoval(name string) error {
 }
 
 func (m *Manager) CreateVM(ctx context.Context, req *agent.CmdCreateVM) error {
-	lock := m.instanceLock(req.VmId)
-	lock.Lock()
-	defer lock.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	unlock := m.lockInstance(req.VmId, false)
+	if unlock == nil {
+		return fmt.Errorf("Incus instance %s already has a Runman operation in progress", req.VmId)
+	}
+	defer unlock()
 	if err := m.checkPendingRemoval(req.VmId); err != nil {
 		return err
 	}
-	if err := checkInstanceNameAvailable(ctx, req.VmId); err != nil {
+	if err := m.checkInstanceNameAvailable(ctx, req.VmId); err != nil {
 		return err
 	}
-	return m.createVM(ctx, req)
+	imageSource, err := m.readyInstanceSource(ctx, req.OsImage)
+	if err != nil {
+		return err
+	}
+	return m.createVM(ctx, req, imageSource)
 }
 
 func (m *Manager) DeleteVM(ctx context.Context, vmID string) error {
-	lock := m.instanceLock(vmID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockInstance(vmID, true)
+	defer unlock()
 	return m.runRemoval(ctx, vmID, false, false)
 }
 
 func (m *Manager) StartVM(ctx context.Context, vmID string) error {
-	lock := m.instanceLock(vmID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockInstance(vmID, true)
+	defer unlock()
 	if err := m.checkPendingRemoval(vmID); err != nil {
 		return err
 	}
@@ -144,9 +182,8 @@ func (m *Manager) StartVM(ctx context.Context, vmID string) error {
 }
 
 func (m *Manager) StopVM(ctx context.Context, vmID string, force bool) error {
-	lock := m.instanceLock(vmID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockInstance(vmID, true)
+	defer unlock()
 	if err := m.checkPendingRemoval(vmID); err != nil {
 		return err
 	}
@@ -154,9 +191,8 @@ func (m *Manager) StopVM(ctx context.Context, vmID string, force bool) error {
 }
 
 func (m *Manager) RestartVM(ctx context.Context, vmID string) error {
-	lock := m.instanceLock(vmID)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockInstance(vmID, true)
+	defer unlock()
 	if err := m.checkPendingRemoval(vmID); err != nil {
 		return err
 	}
@@ -164,15 +200,18 @@ func (m *Manager) RestartVM(ctx context.Context, vmID string) error {
 }
 
 func (m *Manager) ReinstallVM(ctx context.Context, req *agent.CmdReinstallVM) error {
-	lock := m.instanceLock(req.VmId)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := m.lockInstance(req.VmId, false)
+	if unlock == nil {
+		return fmt.Errorf("Incus instance %s already has a Runman operation in progress", req.VmId)
+	}
+	defer unlock()
+	imageSource, err := m.readyInstanceSource(ctx, req.OsImage)
+	if err != nil {
+		return err
+	}
 	if err := m.runRemoval(ctx, req.VmId, false, true); err != nil {
 		return fmt.Errorf("clean up previous instance: %w", err)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	return m.createVM(ctx, &agent.CmdCreateVM{
 		VmId:          req.VmId,
 		OsImage:       req.OsImage,
@@ -181,12 +220,20 @@ func (m *Manager) ReinstallVM(ctx context.Context, req *agent.CmdReinstallVM) er
 		RamMb:         req.RamMb,
 		DiskGb:        req.DiskGb,
 		BandwidthMbps: req.BandwidthMbps,
-	})
+	}, imageSource)
 }
 
 // --- 内部方法（不带锁） ---
 
-func (m *Manager) createVM(ctx context.Context, req *agent.CmdCreateVM) error {
+func (m *Manager) createVM(ctx context.Context, req *agent.CmdCreateVM, imageSource api.InstanceSource) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	client, err := m.connectProvisioning(ctx)
+	if err != nil {
+		return fmt.Errorf("connect for Incus create of %s: %w", req.VmId, err)
+	}
+	defer client.Disconnect()
+
 	// 限制最低配置：CPU 1核，内存 128MB，磁盘 1GB
 	if req.Cpu < 1 {
 		req.Cpu = 1
@@ -198,22 +245,23 @@ func (m *Manager) createVM(ctx context.Context, req *agent.CmdCreateVM) error {
 		req.DiskGb = 1
 	}
 
-	// 1. 分配索引
-	idx, err := m.db.NextIncusIdx()
+	if err := checkLifecycleOperations(client, req.VmId); err != nil {
+		return err
+	}
+	if err := requireAbsentInstance(client, req.VmId); err != nil {
+		return err
+	}
+	network, err := m.reserveIncusNetwork(req.VmId, req.OsImage)
 	if err != nil {
 		return err
 	}
 
-	ipv4, ipv6s := m.computeIPs(idx)
-	hasV6 := len(ipv6s) > 0
-
-	// 纯 IPv6 容器：必须已具备可用 IPv6 子网，且不分配 IPv4
-	if m.ipv6Only {
-		if !hasV6 {
-			return fmt.Errorf("IPv6-only containers require an IPv6 subnet (set IPV6_MODE=subnet/snat); current ipv6_mode=%q", m.ipv6Mode)
-		}
-		ipv4 = "" // 不分配 IPv4
+	ipv4 := network.IPv4
+	var ipv6s []string
+	if network.IPv6s != "" {
+		ipv6s = strings.Split(network.IPv6s, ",")
 	}
+	hasV6 := len(ipv6s) != 0
 
 	// 计算掩码以便在 cloud-init 中使用
 	ipv6Mask := "64"
@@ -221,65 +269,6 @@ func (m *Manager) createVM(ctx context.Context, req *agent.CmdCreateVM) error {
 		ipv6Mask = fmt.Sprintf("%d", prefix.Bits())
 	}
 	gw6 := m.ipv6Gateway()
-
-	// 转换镜像别名
-	alias := req.OsImage
-	if alias == "debian" {
-		alias = "debian/13/cloud"
-	} else if alias == "alpine" {
-		// 支持使用定制 alpine 基础镜像（如 podcctv/alpine-base）替代内置镜像
-		if m.alpineBase != "" {
-			alias = m.alpineBase
-		} else {
-			alias = DefaultAlpineImage
-		}
-	}
-
-	// 自定义基础镜像（本地已导入的别名）走本地源，不走 simplestreams
-	baseIsLocal := m.alpineBase != "" && req.OsImage == "alpine"
-
-	arch := runtime.GOARCH
-	if arch == "x86_64" || arch == "amd64" {
-		arch = "amd64"
-	} else if arch == "aarch64" || arch == "arm64" {
-		arch = "arm64"
-	}
-
-	if !strings.Contains(alias, arch) {
-		alias = fmt.Sprintf("%s/%s", alias, arch)
-	}
-
-	imageSource := api.InstanceSource{
-		Type:     "image",
-		Server:   "https://images.linuxcontainers.org",
-		Protocol: "simplestreams",
-		Alias:    alias,
-	}
-
-	readyAlias := alias + "/ready"
-	if req.OsImage == "alpine" {
-		readyAlias = alias + "/" + alpineReadyImageRevision
-	}
-	_, _, err = m.client.GetImageAlias(readyAlias)
-	if err != nil {
-		m.buildMu.Lock()
-		_, _, err = m.client.GetImageAlias(readyAlias)
-		if err != nil {
-			log.Printf("[Incus] Building ready image for %s...", alias)
-			if buildErr := m.ensureReadyImage(ctx, alias, readyAlias, req.OsImage, baseIsLocal); buildErr != nil {
-				m.buildMu.Unlock()
-				return fmt.Errorf("auto-build image failed: %w", buildErr)
-			}
-		}
-		m.buildMu.Unlock()
-		imageSource.Server = ""
-		imageSource.Protocol = ""
-		imageSource.Alias = readyAlias
-	} else {
-		imageSource.Server = ""
-		imageSource.Protocol = ""
-		imageSource.Alias = readyAlias
-	}
 
 	// ready 镜像已预装软件包并配置好 sshd（CI 预构建或 ensureReadyImage 构建），
 	// 实例级 cloud-init 只负责密码与网络，避免开机时的装包/服务操作
@@ -488,7 +477,7 @@ write_files:
 		"eth0": nic,
 	}
 
-	op, err := m.client.CreateInstance(api.InstancesPost{
+	op, err := client.CreateInstance(api.InstancesPost{
 		Name:   req.VmId,
 		Type:   api.InstanceTypeContainer,
 		Source: imageSource,
@@ -502,23 +491,30 @@ write_files:
 		return fmt.Errorf("create instance: %w", err)
 	}
 
-	if err := op.Wait(); err != nil {
-		return fmt.Errorf("wait for create: %w", err)
+	if err := waitLifecycleOperation(client, op.Get().ID, req.VmId, "create"); err != nil {
+		return err
 	}
 
-	if err := m.startVM(ctx, req.VmId); err != nil {
+	if err := checkLifecycleOperations(client, req.VmId); err != nil {
+		return err
+	}
+	if err := submitInstanceState(client, req.VmId, api.InstanceStatePut{Action: "start"}); err != nil {
 		return err
 	}
 	// Not every custom Incus image ships cloud-init (including lightweight
 	// Alpine images). Apply the same credentials and network configuration
 	// through the Incus agent after boot so IPv6-only instances are usable
 	// regardless of image cloud-init support.
-	if err := m.configureRunningInstance(ctx, req.VmId, req.OsImage, req.RootPassword, ipv4, ipv6s, ipv6Mask, gw6); err != nil {
-		_ = m.deleteVM(ctx, req.VmId)
+	if err := m.configureRunningInstance(ctx, client, req.VmId, req.OsImage, req.RootPassword, ipv4, ipv6s, ipv6Mask, gw6); err != nil {
+		// A guest command may still be running after its response is lost.
+		// Keep the instance and its IP reservation for an explicit retry.
 		return fmt.Errorf("configure running instance: %w", err)
 	}
 
-	bizConf, _ := m.db.GetVMConfig(req.VmId)
+	bizConf, err := m.db.GetVMConfig(req.VmId)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("read registration for %s: %w", req.VmId, err)
+	}
 	if bizConf == nil {
 		bizConf = &db.VMConfig{VMID: req.VmId}
 	}
@@ -528,67 +524,69 @@ write_files:
 	bizConf.Image = req.OsImage
 	bizConf.BandwidthMbps = int(req.BandwidthMbps)
 	bizConf.Status = "running"
-	_ = m.db.SaveVMConfig(bizConf)
-
-	iConf := &db.IncusVMConfig{
-		VMID:      req.VmId,
-		Idx:       idx,
-		Container: req.VmId,
-		Image:     req.OsImage,
-		IPv4:      ipv4,
-		IPv6:      firstOrEmpty(ipv6s),
-		IPv6s:     strings.Join(ipv6s, ","),
-		IPv6Only:  m.ipv6Only,
-	}
-	_ = m.db.SaveIncusConfig(iConf)
-
-	return nil
+	return m.db.SaveVMConfig(bizConf)
 }
 
-func (m *Manager) deleteVM(ctx context.Context, vmID string) error {
-	if err := removeInstance(ctx, vmID); err != nil {
-		return err
-	}
+func (m *Manager) reserveIncusNetwork(name, image string) (*db.IncusVMConfig, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-	// Keep registration and networking intact until Incus confirms deletion.
-	// A retry also cleans up registration when the instance is already absent.
-	if err := m.db.DeleteVMConfig(vmID); err != nil {
-		log.Printf("[Incus][DeleteVM] error: failed to delete VMConfig for %s: %v", vmID, err)
-		return fmt.Errorf("delete VMConfig: %w", err)
+	existing, err := m.db.GetIncusConfig(name)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
 	}
-	if err := m.db.DeleteIncusConfig(vmID); err != nil {
-		log.Printf("[Incus][DeleteVM] warning: failed to delete IncusConfig for %s: %v", vmID, err)
+	var idx int
+	if existing != nil && existing.Idx >= 2 && existing.Idx <= 4094 {
+		idx = existing.Idx
+	} else {
+		idx, err = m.db.NextIncusIdx()
+		if err != nil {
+			return nil, err
+		}
 	}
-
-	return nil
+	ipv4, ipv6s := m.computeIPs(idx)
+	if m.ipv6Only {
+		if len(ipv6s) == 0 {
+			return nil, fmt.Errorf("IPv6-only containers require an IPv6 subnet (set IPV6_MODE=subnet/snat); current ipv6_mode=%q", m.ipv6Mode)
+		}
+		ipv4 = ""
+	}
+	network := &db.IncusVMConfig{
+		VMID: name, Container: name, Idx: idx, Image: image,
+		IPv4: ipv4, IPv6: firstOrEmpty(ipv6s), IPv6s: strings.Join(ipv6s, ","), IPv6Only: m.ipv6Only,
+	}
+	if err := m.db.SaveIncusConfig(network); err != nil {
+		return nil, fmt.Errorf("reserve network for %s: %w", name, err)
+	}
+	return network, nil
 }
 
 func (m *Manager) startVM(ctx context.Context, vmID string) error {
 	return changeInstanceState(ctx, vmID, api.InstanceStatePut{Action: "start"})
 }
 
-func (m *Manager) configureRunningInstance(ctx context.Context, vmID, distro, rootPassword, ipv4 string, ipv6s []string, ipv6Mask, gw6 string) error {
-	if err := m.execInstanceWithRetry(ctx, vmID, []string{"/bin/sh", "-c", "mkdir -p /etc/cloud /etc/network /etc/systemd/network /etc/ssh/sshd_config.d /usr/local/sbin /run/sshd"}); err != nil {
+func (m *Manager) configureRunningInstance(ctx context.Context, client incus.InstanceServer, vmID, distro, rootPassword, ipv4 string, ipv6s []string, ipv6Mask, gw6 string) error {
+	if err := execInstanceForCreate(ctx, client, vmID, []string{"/bin/sh", "-c", "mkdir -p /etc/cloud /etc/network /etc/systemd/network /etc/ssh/sshd_config.d /usr/local/sbin /run/sshd"}); err != nil {
 		return fmt.Errorf("prepare configuration directories: %w", err)
 	}
 
-	if err := m.putInstanceFile(vmID, "/run/runman-root-password", "root:"+rootPassword+"\n", 0o600); err != nil {
+	if err := putInstanceFile(client, vmID, "/run/runman-root-password", "root:"+rootPassword+"\n", 0o600); err != nil {
 		return fmt.Errorf("stage root password: %w", err)
 	}
-	defer func() { _ = m.client.DeleteInstanceFile(vmID, "/run/runman-root-password") }()
+	defer func() { _ = client.DeleteInstanceFile(vmID, "/run/runman-root-password") }()
 
 	sshConfig := "PermitRootLogin yes\nPasswordAuthentication yes\n"
 	banner := m.bannerContent()
 	if banner != "" {
 		sshConfig += "Banner /etc/issue.net\n"
-		if err := m.putInstanceFile(vmID, "/etc/motd", banner+"\n", 0o644); err != nil {
+		if err := putInstanceFile(client, vmID, "/etc/motd", banner+"\n", 0o644); err != nil {
 			return fmt.Errorf("write motd: %w", err)
 		}
-		if err := m.putInstanceFile(vmID, "/etc/issue.net", banner+"\n", 0o644); err != nil {
+		if err := putInstanceFile(client, vmID, "/etc/issue.net", banner+"\n", 0o644); err != nil {
 			return fmt.Errorf("write SSH banner: %w", err)
 		}
 	}
-	if err := m.putInstanceFile(vmID, "/etc/ssh/sshd_config.d/99-runman.conf", sshConfig, 0o644); err != nil {
+	if err := putInstanceFile(client, vmID, "/etc/ssh/sshd_config.d/99-runman.conf", sshConfig, 0o644); err != nil {
 		return fmt.Errorf("write SSH policy: %w", err)
 	}
 
@@ -598,7 +596,7 @@ func (m *Manager) configureRunningInstance(ctx context.Context, vmID, distro, ro
 		// Incus 6 and then wait several minutes for unrelated EC2 metadata. The
 		// Agent owns credentials and networking for these instances, so disable
 		// cloud-init before it can race with the deterministic runtime config.
-		if err := m.putInstanceFile(vmID, "/etc/cloud/cloud-init.disabled", "managed by runman-agent\n", 0o644); err != nil {
+		if err := putInstanceFile(client, vmID, "/etc/cloud/cloud-init.disabled", "managed by runman-agent\n", 0o644); err != nil {
 			return fmt.Errorf("disable Alpine cloud-init: %w", err)
 		}
 		networkPath = "/etc/network/interfaces"
@@ -638,7 +636,7 @@ func (m *Manager) configureRunningInstance(ctx context.Context, vmID, distro, ro
 		}
 		activate = "rm -f /etc/systemd/network/10-cloud-init-*.network /run/systemd/network/10-cloud-init-*.network; systemctl restart systemd-networkd; ssh-keygen -A; systemctl enable --now ssh"
 	}
-	if err := m.putInstanceFile(vmID, networkPath, networkConfig, 0o644); err != nil {
+	if err := putInstanceFile(client, vmID, networkPath, networkConfig, 0o644); err != nil {
 		return fmt.Errorf("write network configuration: %w", err)
 	}
 	if distro == "alpine" {
@@ -650,14 +648,14 @@ func (m *Manager) configureRunningInstance(ctx context.Context, vmID, distro, ro
 			"  sleep 1\n" +
 			"done\n" +
 			"exit 1\n"
-		if err := m.putInstanceFile(vmID, "/usr/local/sbin/runman-network-init", fallbackNetworkInit, 0o755); err != nil {
+		if err := putInstanceFile(client, vmID, "/usr/local/sbin/runman-network-init", fallbackNetworkInit, 0o755); err != nil {
 			return fmt.Errorf("write Alpine network init fallback: %w", err)
 		}
 	}
 
 	command := "chpasswd < /run/runman-root-password; rm -f /run/runman-root-password; " +
 		"grep -q '^Include /etc/ssh/sshd_config.d/\\*.conf' /etc/ssh/sshd_config 2>/dev/null || echo 'Include /etc/ssh/sshd_config.d/*.conf' >> /etc/ssh/sshd_config; " + activate
-	if err := m.execInstanceWithRetry(ctx, vmID, []string{"/bin/sh", "-c", command}); err != nil {
+	if err := execInstanceForCreate(ctx, client, vmID, []string{"/bin/sh", "-c", command}); err != nil {
 		return fmt.Errorf("activate instance configuration: %w", err)
 	}
 
@@ -666,10 +664,10 @@ func (m *Manager) configureRunningInstance(ctx context.Context, vmID, distro, ro
 	// lightweight Alpine images are left with an empty /etc/resolv.conf. Write
 	// an explicit resolver file after the network restart so IPv6-only guests
 	// can resolve names without depending on image-specific cloud-init hooks.
-	if err := m.execInstanceWithRetry(ctx, vmID, []string{"/bin/sh", "-c", "rm -f /etc/resolv.conf"}); err != nil {
+	if err := execInstanceForCreate(ctx, client, vmID, []string{"/bin/sh", "-c", "rm -f /etc/resolv.conf"}); err != nil {
 		return fmt.Errorf("prepare resolver configuration: %w", err)
 	}
-	if err := m.putInstanceFile(vmID, "/etc/resolv.conf", instanceResolvConf(ipv4, len(ipv6s) > 0), 0o644); err != nil {
+	if err := putInstanceFile(client, vmID, "/etc/resolv.conf", instanceResolvConf(ipv4, len(ipv6s) > 0), 0o644); err != nil {
 		return fmt.Errorf("write resolver configuration: %w", err)
 	}
 	return nil
@@ -692,8 +690,8 @@ func instanceResolvConf(ipv4 string, hasIPv6 bool) string {
 	return b.String()
 }
 
-func (m *Manager) putInstanceFile(vmID, path, content string, mode int) error {
-	return m.client.CreateInstanceFile(vmID, path, incus.InstanceFileArgs{
+func putInstanceFile(client incus.InstanceServer, vmID, path, content string, mode int) error {
+	return client.CreateInstanceFile(vmID, path, incus.InstanceFileArgs{
 		Content:   strings.NewReader(content),
 		UID:       0,
 		GID:       0,
@@ -703,14 +701,28 @@ func (m *Manager) putInstanceFile(vmID, path, content string, mode int) error {
 	})
 }
 
-func (m *Manager) execInstanceWithRetry(ctx context.Context, vmID string, command []string) error {
+func execInstanceForCreate(ctx context.Context, client incus.InstanceServer, vmID string, command []string) error {
 	var lastErr error
 	for attempt := 0; attempt < 20; attempt++ {
-		op, err := m.client.ExecInstance(vmID, api.InstanceExecPost{Command: command}, nil)
+		op, err := client.ExecInstance(vmID, api.InstanceExecPost{Command: command}, nil)
 		if err == nil {
-			if err = op.Wait(); err == nil {
-				return nil
+			id := op.Get().ID
+			result, _, err := client.GetOperationWait(id, -1)
+			if err != nil {
+				return fmt.Errorf("wait for guest setup on %s (operation %s): %w", vmID, id, err)
 			}
+			if result.StatusCode != api.Success {
+				return fmt.Errorf("guest setup on %s (operation %s) returned %s: %s", vmID, id, result.Status, result.Err)
+			}
+			if exitCode, ok := result.Metadata["return"].(float64); ok && exitCode != 0 {
+				return fmt.Errorf("guest setup on %s (operation %s) exited with status %g", vmID, id, exitCode)
+			}
+			return nil
+		}
+		// A transport failure or deadline can leave an accepted exec in
+		// flight. Retry only a response that clearly rejected the request.
+		if !api.StatusErrorCheck(err, http.StatusNotFound, http.StatusConflict) {
+			return err
 		}
 		lastErr = err
 		select {
@@ -731,7 +743,20 @@ func (m *Manager) restartVM(ctx context.Context, vmID string) error {
 }
 
 func (m *Manager) ensureReadyImage(ctx context.Context, baseAlias, readyAlias, distro string, baseIsLocal bool) error {
-	builderName := fmt.Sprintf("builder-%d", time.Now().Unix())
+	ctx, cancel := context.WithTimeout(ctx, imageBuildTimeout)
+	defer cancel()
+	client, err := m.connectProvisioning(ctx)
+	if err != nil {
+		return err
+	}
+	defer client.Disconnect()
+	builderName := imageBuilderName(readyAlias)
+	if err := checkLifecycleOperations(client, builderName); err != nil {
+		return err
+	}
+	if err := requireAbsentInstance(client, builderName); err != nil {
+		return fmt.Errorf("check the previous image builder before retrying: %w", err)
+	}
 
 	pkgSSH := "openssh-server"
 	pkgCron := "cron"
@@ -750,13 +775,13 @@ func (m *Manager) ensureReadyImage(ctx context.Context, baseAlias, readyAlias, d
 	// 避免把缺少 sshd 或仍有旧版 OpenSSH 的镜像发布成 ready 别名。
 	installCmd := fmt.Sprintf("apt-get update && apt-get install -y bash wget curl %s sshpass sudo %s lsof iptables dos2unix", pkgSSH, pkgCron)
 	retryCmd := fmt.Sprintf("for i in $(seq 1 30); do command -v sshd >/dev/null 2>&1 && break; %s; sleep 5; done", installCmd)
-	buildDoneCmd := "command -v sshd >/dev/null 2>&1 && touch /root/build_done"
+	buildDoneCmd := "if command -v sshd >/dev/null 2>&1; then touch /root/build_done; else touch /root/build_failed; fi"
 	if distro == "alpine" {
 		const packageUpdateMarker = "/root/.runman-apk-upgrade-ok"
 		versionCheckCmd := fmt.Sprintf("test $(awk '/^P:openssh-server$/ { wanted=1; next } wanted && /^V:/ { print substr($0,3); exit } wanted && /^[A-Z]:/ { wanted=0 }' /lib/apk/db/installed) = %s", alpineOpenSSHFixedVersion)
-		installCmd = fmt.Sprintf("rm -f %s && apk upgrade -U -a && apk add --no-cache bash wget curl %s sshpass sudo %s lsof iptables dos2unix && %s && touch %s", packageUpdateMarker, pkgSSH, pkgCron, versionCheckCmd, packageUpdateMarker)
+		installCmd = fmt.Sprintf("rm -f %s && apk upgrade -U -a && apk add --no-cache bash wget curl %s sshpass sudo %s lsof iptables dos2unix && touch %s", packageUpdateMarker, pkgSSH, pkgCron, packageUpdateMarker)
 		retryCmd = fmt.Sprintf("for i in $(seq 1 30); do %s && test -f %s && command -v sshd >/dev/null 2>&1 && break; sleep 5; done", installCmd, packageUpdateMarker)
-		buildDoneCmd = fmt.Sprintf("test -f %s && command -v sshd >/dev/null 2>&1 && rm -f %s && touch /root/build_done", packageUpdateMarker, packageUpdateMarker)
+		buildDoneCmd = fmt.Sprintf("if test -f %s && command -v sshd >/dev/null 2>&1 && %s; then rm -f %s && touch /root/build_done; else touch /root/build_failed; fi", packageUpdateMarker, versionCheckCmd, packageUpdateMarker)
 	}
 
 	builderUserData := fmt.Sprintf(`#cloud-config
@@ -777,15 +802,15 @@ packages:
   - dos2unix
 runcmd:
   %s
-  - [ sh, -c, "%s" ]
+  - [ sh, -c, %s ]
   - mkdir -p /etc/ssh/sshd_config.d
   - [ sh, -c, "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\nListenAddress 0.0.0.0\\nListenAddress ::\\n' > /etc/ssh/sshd_config.d/99-runman.conf" ]
   - sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
   - sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
   - [ sh, -c, "systemctl enable ssh 2>/dev/null || rc-update add sshd default 2>/dev/null || true" ]
   - [ sh, -c, "systemctl enable %s 2>/dev/null || rc-update add %s default 2>/dev/null || true" ]
-  - [ sh, -c, "%s" ]
-`, pkgSSH, pkgCron, aptConfig, retryCmd, pkgCron, pkgCron, buildDoneCmd)
+  - [ sh, -c, %s ]
+`, pkgSSH, pkgCron, aptConfig, strconv.Quote(retryCmd), pkgCron, pkgCron, strconv.Quote(buildDoneCmd))
 
 	var builderSource api.InstanceSource
 	if baseIsLocal {
@@ -820,7 +845,7 @@ runcmd:
 		},
 	}
 
-	op, err := m.client.CreateInstance(api.InstancesPost{
+	request := api.InstancesPost{
 		Name:   builderName,
 		Type:   api.InstanceTypeContainer,
 		Source: builderSource,
@@ -830,38 +855,23 @@ runcmd:
 			},
 			Devices: builderDevices,
 		},
-	})
-	if err != nil {
-		// 私有镜像服务器拉取失败（版本缺失/不可达/索引异常），回退到上游 linuxcontainers
-		if m.imageMirror != "" && builderSource.Server == m.imageMirror {
-			log.Printf("[Incus] mirror pull failed (%v), falling back to images.linuxcontainers.org", err)
-			builderSource = api.InstanceSource{
-				Type:     "image",
-				Server:   "https://images.linuxcontainers.org",
-				Protocol: "simplestreams",
-				Alias:    baseAlias,
-			}
-			op, err = m.client.CreateInstance(api.InstancesPost{
-				Name:   builderName,
-				Type:   api.InstanceTypeContainer,
-				Source: builderSource,
-				InstancePut: api.InstancePut{
-					Config: map[string]string{
-						"cloud-init.user-data": builderUserData,
-					},
-					Devices: builderDevices,
-				},
-			})
-		}
-		if err != nil {
-			return err
-		}
 	}
-	if err := op.Wait(); err != nil {
-		return fmt.Errorf("create image builder: %w", err)
+	op, err := client.CreateInstance(request)
+	if m.imageMirror != "" && builderSource.Server == m.imageMirror &&
+		api.StatusErrorCheck(err, http.StatusBadRequest, http.StatusNotFound) {
+		log.Printf("[Incus] mirror rejected create for %s, falling back to images.linuxcontainers.org", builderName)
+		request.Source.Server = "https://images.linuxcontainers.org"
+		request.Source.Alias = baseAlias
+		op, err = client.CreateInstance(request)
+	}
+	if err != nil {
+		return fmt.Errorf("submit creation of builder %s: %w", builderName, err)
+	}
+	if err := waitLifecycleOperation(client, op.Get().ID, builderName, "create builder"); err != nil {
+		return err
 	}
 
-	cleanupBuilder := true
+	cleanupBuilder := false
 	defer func() {
 		if cleanupBuilder {
 			if err := removeInstance(context.WithoutCancel(ctx), builderName); err != nil {
@@ -873,31 +883,24 @@ runcmd:
 	if err := m.startVM(ctx, builderName); err != nil {
 		return err
 	}
+	cleanupBuilder = true
 
 	log.Printf("[Incus] Waiting for builder %s to complete installation...", builderName)
-	success := false
-	for i := 0; i < 120; i++ {
-		_, _, err := m.client.GetInstanceFile(builderName, "/root/build_done")
-		if err == nil {
-			success = true
-			break
-		}
-		time.Sleep(5 * time.Second)
-	}
-
-	if !success {
-		return fmt.Errorf("builder timed out or failed to install packages")
-	}
-
-	// 清理构建标记，避免其残留在发布的镜像里
-	_ = m.client.DeleteInstanceFile(builderName, "/root/build_done")
-
-	if err := m.stopVM(ctx, builderName, false); err != nil {
-		cleanupBuilder = false
+	if err := waitForBuilderPackages(ctx, client, builderName); err != nil {
 		return err
 	}
 
-	op, err = m.client.CreateImage(api.ImagesPost{
+	// 清理构建标记，避免其残留在发布的镜像里
+	if err := client.DeleteInstanceFile(builderName, "/root/build_done"); err != nil {
+		return fmt.Errorf("remove readiness marker from %s: %w", builderName, err)
+	}
+
+	cleanupBuilder = false
+	if err := m.stopVM(ctx, builderName, false); err != nil {
+		return err
+	}
+
+	op, err = client.CreateImage(api.ImagesPost{
 		Source: &api.ImagesPostSource{
 			Type: "instance",
 			Name: builderName,
@@ -905,9 +908,13 @@ runcmd:
 		Aliases: []api.ImageAlias{{Name: readyAlias}},
 	}, nil)
 	if err != nil {
+		return fmt.Errorf("submit image publication from %s: %w", builderName, err)
+	}
+	if err := waitLifecycleOperation(client, op.Get().ID, builderName, "publish image"); err != nil {
 		return err
 	}
-	return op.Wait()
+	cleanupBuilder = true
+	return nil
 }
 
 // computeIPs 根据索引计算静态 IPv4 以及（IPv6 模式下）一组静态 IPv6 地址。
@@ -1229,15 +1236,22 @@ func (m *Manager) Cleanup(ctx context.Context) error {
 	return m.cleanupOrphanPortForwards(registered, live)
 }
 
-func checkInstanceNameAvailable(ctx context.Context, name string) error {
+func (m *Manager) checkInstanceNameAvailable(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	client, err := connectLifecycle(ctx)
+	client, err := m.connectProvisioning(ctx)
 	if err != nil {
 		return err
 	}
 	defer client.Disconnect()
-	_, _, err = client.GetInstance(name)
+	if err := checkLifecycleOperations(client, name); err != nil {
+		return err
+	}
+	return requireAbsentInstance(client, name)
+}
+
+func requireAbsentInstance(client incus.InstanceServer, name string) error {
+	_, _, err := client.GetInstance(name)
 	if api.StatusErrorCheck(err, http.StatusNotFound) {
 		return nil
 	}

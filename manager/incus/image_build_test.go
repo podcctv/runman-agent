@@ -1,0 +1,264 @@
+//go:build linux
+
+package incus
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	incus "github.com/lxc/incus/v6/client"
+	"github.com/lxc/incus/v6/shared/api"
+
+	"runman-agent/db"
+	"runman-agent/proto/agent"
+)
+
+func TestReadyImageBuildDoesNotBlockOtherImages(t *testing.T) {
+	var m Manager
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var released sync.Once
+	unblock := func() { released.Do(func() { close(release) }) }
+	defer unblock()
+	done := make(chan error, 1)
+	noAlias := func() (bool, error) { return false, nil }
+	go func() {
+		done <- m.prepareReadyImage("alpine", noAlias, func() error {
+			close(entered)
+			<-release
+			return context.DeadlineExceeded
+		})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("first builder did not start")
+	}
+	if err := m.prepareReadyImage("alpine", noAlias, func() error {
+		return errors.New("duplicate build started")
+	}); err == nil || !strings.Contains(err.Error(), imageBuilderName("alpine")) {
+		t.Fatalf("expected a busy response naming the existing builder, got %v", err)
+	}
+	built := false
+	if err := m.prepareReadyImage("debian", func() (bool, error) {
+		return built, nil
+	}, func() error {
+		built = true
+		return nil
+	}); err != nil || !built {
+		t.Fatalf("other image was not built: %v", err)
+	}
+	unblock()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected builder timeout, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first builder did not return")
+	}
+	retryStarted := false
+	err := m.prepareReadyImage("alpine", func() (bool, error) {
+		return retryStarted, nil
+	}, func() error {
+		retryStarted = true
+		return nil
+	})
+	if err != nil || !retryStarted {
+		t.Fatalf("previous failure left the image locally locked: %v", err)
+	}
+}
+
+func TestImageLookupFailureDoesNotStartBuilder(t *testing.T) {
+	var m Manager
+	err := m.prepareReadyImage("alpine", func() (bool, error) {
+		return false, context.DeadlineExceeded
+	}, func() error {
+		t.Fatal("lookup failure must not be interpreted as a missing alias")
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+}
+
+type builderMarkerClient struct {
+	incus.InstanceServer
+	marker string
+}
+
+func (c builderMarkerClient) GetInstanceFile(_, path string) (io.ReadCloser, *incus.InstanceFileResponse, error) {
+	if path == c.marker {
+		return io.NopCloser(strings.NewReader("")), nil, nil
+	}
+	return nil, nil, api.StatusErrorf(http.StatusNotFound, "missing marker")
+}
+
+func TestBuilderReadinessRecognizesFailureAndCancellation(t *testing.T) {
+	failure := builderMarkerClient{marker: "/root/build_failed"}
+	if err := waitForBuilderPackages(context.Background(), failure, "builder-test"); err == nil || !strings.Contains(err.Error(), "failed package installation") {
+		t.Fatalf("expected immediate build failure, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitForBuilderPackages(ctx, builderMarkerClient{}, "builder-test"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}
+
+func TestConcurrentIncusCreatesReserveDifferentIPs(t *testing.T) {
+	database, err := db.Init(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	m := Manager{db: database}
+	var first, second *db.IncusVMConfig
+	var firstErr, secondErr error
+	var jobs sync.WaitGroup
+	jobs.Add(2)
+	go func() {
+		defer jobs.Done()
+		first, firstErr = m.reserveIncusNetwork("first", "alpine")
+	}()
+	go func() {
+		defer jobs.Done()
+		second, secondErr = m.reserveIncusNetwork("second", "alpine")
+	}()
+	jobs.Wait()
+	if firstErr != nil || secondErr != nil {
+		t.Fatalf("reserve IPs: %v, %v", firstErr, secondErr)
+	}
+	if first.Idx == second.Idx || first.IPv4 == second.IPv4 {
+		t.Fatalf("same reservation: %+v, %+v", first, second)
+	}
+	retry, err := m.reserveIncusNetwork("first", "alpine")
+	if err != nil || retry.Idx != first.Idx {
+		t.Fatalf("retry did not retain original reservation: %+v, %v", retry, err)
+	}
+}
+
+type provisioningTestClient struct {
+	incus.InstanceServer
+	ctx            context.Context
+	builderStarted chan<- string
+	guestRequest   chan<- api.InstancesPost
+}
+
+func (c provisioningTestClient) Disconnect() {}
+
+func (c provisioningTestClient) GetOperations() ([]api.Operation, error) {
+	return nil, nil
+}
+
+func (c provisioningTestClient) GetInstance(string) (*api.Instance, string, error) {
+	return nil, "", api.StatusErrorf(http.StatusNotFound, "no existing instance")
+}
+
+func (c provisioningTestClient) GetImageAlias(name string) (*api.ImageAliasesEntry, string, error) {
+	if strings.HasPrefix(name, "debian/") {
+		return &api.ImageAliasesEntry{Name: name}, "", nil
+	}
+	return nil, "", api.StatusErrorf(http.StatusNotFound, "no ready image")
+}
+
+func (c provisioningTestClient) CreateInstance(request api.InstancesPost) (incus.Operation, error) {
+	if strings.HasPrefix(request.Name, "builder-") {
+		c.builderStarted <- request.Name
+		<-c.ctx.Done()
+		return nil, c.ctx.Err()
+	}
+	c.guestRequest <- request
+	return removalTestOperation{id: "create"}, nil
+}
+
+func (c provisioningTestClient) UpdateInstanceState(string, api.InstanceStatePut, string) (incus.Operation, error) {
+	return removalTestOperation{id: "start"}, nil
+}
+
+func (c provisioningTestClient) GetOperationWait(string, int) (*api.Operation, string, error) {
+	return &api.Operation{StatusCode: api.Success, Metadata: map[string]any{"return": float64(0)}}, "", nil
+}
+
+func (c provisioningTestClient) ExecInstance(string, api.InstanceExecPost, *incus.InstanceExecArgs) (incus.Operation, error) {
+	return removalTestOperation{id: "exec"}, nil
+}
+
+func (c provisioningTestClient) CreateInstanceFile(string, string, incus.InstanceFileArgs) error {
+	return nil
+}
+
+func (c provisioningTestClient) DeleteInstanceFile(string, string) error {
+	return nil
+}
+
+func TestCreateVMFromReadyImageWhileAnotherBuilderIsStalled(t *testing.T) {
+	database, err := db.Init(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	builderStarted := make(chan string, 1)
+	guestRequest := make(chan api.InstancesPost, 1)
+	m := Manager{
+		db: database,
+		connectProvisioning: func(ctx context.Context) (incus.InstanceServer, error) {
+			return provisioningTestClient{ctx: ctx, builderStarted: builderStarted, guestRequest: guestRequest}, nil
+		},
+	}
+
+	coldCtx, cancelCold := context.WithCancel(context.Background())
+	defer cancelCold()
+	coldResult := make(chan error, 1)
+	go func() {
+		coldResult <- m.CreateVM(coldCtx, &agent.CmdCreateVM{VmId: "cold-alpine", OsImage: "alpine"})
+	}()
+	var builderName string
+	select {
+	case builderName = <-builderStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cold builder did not enter Incus creation")
+	}
+
+	hotResult := make(chan error, 1)
+	go func() {
+		hotResult <- m.CreateVM(context.Background(), &agent.CmdCreateVM{VmId: "ready-debian", OsImage: "debian"})
+	}()
+	select {
+	case err := <-hotResult:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a stalled builder blocked creation from a ready image")
+	}
+	var request api.InstancesPost
+	select {
+	case request = <-guestRequest:
+	default:
+		t.Fatal("successful CreateVM did not submit a guest request")
+	}
+	if request.Name != "ready-debian" || !strings.HasSuffix(request.Source.Alias, "/ready") {
+		t.Fatalf("unexpected request for ready guest: name=%q image=%q", request.Name, request.Source.Alias)
+	}
+	if _, err := database.GetVMConfig(request.Name); err != nil {
+		t.Fatalf("created guest was not registered: %v", err)
+	}
+
+	cancelCold()
+	select {
+	case err := <-coldResult:
+		if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), builderName) {
+			t.Fatalf("expected cancellation identifying the builder, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cold builder did not release on cancellation")
+	}
+}

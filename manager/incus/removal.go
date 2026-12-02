@@ -198,11 +198,11 @@ func (m *Manager) ReconcileDeletions(ctx context.Context) {
 	if err != nil || task == nil {
 		return
 	}
-	lock := m.instanceLock(task.VMID)
-	if !lock.TryLock() {
+	unlock := m.lockInstance(task.VMID, false)
+	if unlock == nil {
 		return
 	}
-	defer lock.Unlock()
+	defer unlock()
 	task, err = m.db.GetIncusRemoval(task.VMID)
 	if err != nil || task == nil {
 		return
