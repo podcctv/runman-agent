@@ -754,8 +754,13 @@ func (m *Manager) ensureReadyImage(ctx context.Context, baseAlias, readyAlias, d
 	if err := checkLifecycleOperations(client, builderName); err != nil {
 		return err
 	}
-	if err := requireAbsentInstance(client, builderName); err != nil {
-		return fmt.Errorf("check the previous image builder before retrying: %w", err)
+	if err := reclaimStoppedImageBuilder(client, builderName, readyAlias); err != nil {
+		return fmt.Errorf("check previous image builder before retrying: %w", err)
+	}
+	if _, _, err := client.GetImageAlias(readyAlias); err == nil {
+		return nil
+	} else if !api.StatusErrorCheck(err, http.StatusNotFound) {
+		return fmt.Errorf("recheck ready image %s after builder recovery: %w", readyAlias, err)
 	}
 
 	pkgSSH := "openssh-server"
@@ -852,6 +857,7 @@ runcmd:
 		InstancePut: api.InstancePut{
 			Config: map[string]string{
 				"cloud-init.user-data": builderUserData,
+				imageBuilderAliasKey:   readyAlias,
 			},
 			Devices: builderDevices,
 		},
@@ -870,11 +876,22 @@ runcmd:
 	if err := waitLifecycleOperation(client, op.Get().ID, builderName, "create builder"); err != nil {
 		return err
 	}
+	created, _, err := client.GetInstance(builderName)
+	if err != nil {
+		return fmt.Errorf("read newly created builder %s: %w", builderName, err)
+	}
+	if created.Config[imageBuilderAliasKey] != readyAlias {
+		return fmt.Errorf("ownership of newly created builder %s could not be verified", builderName)
+	}
+	generation, err := removalGeneration(created)
+	if err != nil {
+		return err
+	}
 
 	cleanupBuilder := false
 	defer func() {
 		if cleanupBuilder {
-			if err := removeInstance(context.WithoutCancel(ctx), builderName); err != nil {
+			if err := removeInstance(context.WithoutCancel(ctx), builderName, generation); err != nil {
 				log.Printf("[Incus] Cleanup image builder %s: %v", builderName, err)
 			}
 		}

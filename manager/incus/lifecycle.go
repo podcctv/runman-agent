@@ -58,7 +58,7 @@ func changeInstanceState(ctx context.Context, name string, request api.InstanceS
 	return submitInstanceState(client, name, request)
 }
 
-func removeInstance(ctx context.Context, name string) error {
+func removeInstance(ctx context.Context, name, expectedGeneration string) error {
 	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 
@@ -81,6 +81,9 @@ func removeInstance(ctx context.Context, name string) error {
 	generation, err := removalGeneration(instance)
 	if err != nil {
 		return err
+	}
+	if generation != expectedGeneration {
+		return fmt.Errorf("Incus instance %s no longer belongs to generation %s", name, expectedGeneration)
 	}
 	status, err := verifiedLifecycleState(client, name)
 	if err != nil {
@@ -173,6 +176,10 @@ func checkLifecycleOperations(client incus.InstanceServer, name string) error {
 	if err != nil {
 		return fmt.Errorf("check Incus operations before changing %s: %w", name, err)
 	}
+	return checkActiveLifecycleOperations(operations, name)
+}
+
+func checkActiveLifecycleOperations(operations []api.Operation, name string) error {
 	for _, op := range operations {
 		if op.StatusCode.IsFinal() {
 			continue

@@ -113,6 +113,79 @@ func TestBuilderReadinessRecognizesFailureAndCancellation(t *testing.T) {
 	}
 }
 
+type stoppedBuilderTestClient struct {
+	lifecycleTestClient
+	instance *api.Instance
+	deletes  int
+}
+
+func (c *stoppedBuilderTestClient) GetInstance(string) (*api.Instance, string, error) {
+	if c.instance == nil {
+		return nil, "", api.StatusErrorf(http.StatusNotFound, "missing builder")
+	}
+	return c.instance, "", nil
+}
+
+func (c *stoppedBuilderTestClient) DeleteInstance(string) (incus.Operation, error) {
+	c.deletes++
+	c.instance = nil
+	return removalTestOperation{id: "delete-builder"}, nil
+}
+
+func TestReclaimStoppedImageBuilder(t *testing.T) {
+	const readyAlias = "alpine/amd64/ready-security-v1"
+	name := imageBuilderName(readyAlias)
+	for _, test := range []struct {
+		name        string
+		owner       string
+		status      api.StatusCode
+		operations  []api.Operation
+		wantDeletes int
+	}{
+		{"owned and stopped", readyAlias, api.Stopped, nil, 1},
+		{"stopped with stopped publish operation", readyAlias, api.Stopped, []api.Operation{
+			{ID: "finished", StatusCode: api.Failure, Description: "Downloading image"},
+		}, 1},
+		{"unowned", "", api.Stopped, nil, 0},
+		{"still running", readyAlias, api.Running, nil, 0},
+		{"still stopping", readyAlias, api.Stopped, []api.Operation{
+			{
+				ID: "stop-in-flight", StatusCode: api.Running, Description: "Stopping instance",
+				Resources: map[string][]string{"instances": {"/1.0/instances/" + name}},
+			},
+		}, 0},
+		{"publish with no source resource", readyAlias, api.Stopped, []api.Operation{
+			{ID: "publish-in-flight", StatusCode: api.Running, Description: "Downloading image"},
+		}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &stoppedBuilderTestClient{
+				lifecycleTestClient: lifecycleTestClient{
+					operations: test.operations,
+					state:      &api.InstanceState{StatusCode: api.Stopped},
+					result:     &api.Operation{StatusCode: api.Success},
+				},
+				instance: &api.Instance{
+					InstancePut: api.InstancePut{Config: map[string]string{
+						"volatile.uuid":      originalGeneration,
+						imageBuilderAliasKey: test.owner,
+					}},
+					Name:       name,
+					Type:       string(api.InstanceTypeContainer),
+					StatusCode: test.status,
+				},
+			}
+			err := reclaimStoppedImageBuilder(client, name, readyAlias)
+			if (err == nil) != (test.wantDeletes == 1) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+			if client.deletes != test.wantDeletes {
+				t.Fatalf("submitted %d deletes, expected %d", client.deletes, test.wantDeletes)
+			}
+		})
+	}
+}
+
 func TestConcurrentIncusCreatesReserveDifferentIPs(t *testing.T) {
 	database, err := db.Init(filepath.Join(t.TempDir(), "agent.db"))
 	if err != nil {

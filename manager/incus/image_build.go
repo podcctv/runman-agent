@@ -15,7 +15,10 @@ import (
 	"github.com/lxc/incus/v6/shared/api"
 )
 
-const imageBuildTimeout = 12 * time.Minute
+const (
+	imageBuildTimeout    = 12 * time.Minute
+	imageBuilderAliasKey = "user.runman.ready-image-builder"
+)
 
 func imageBuilderName(alias string) string {
 	digest := sha256.Sum256([]byte(alias))
@@ -89,6 +92,81 @@ func (m *Manager) prepareReadyImage(alias string, lookup func() (bool, error), b
 		return fmt.Errorf("Incus finished publishing but ready image %s was not found", alias)
 	} else {
 		return err
+	}
+}
+
+func reclaimStoppedImageBuilder(client incus.InstanceServer, name, alias string) error {
+	instance, _, err := client.GetInstance(name)
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read builder %s: %w", name, err)
+	}
+	if instance.Type != string(api.InstanceTypeContainer) || instance.Config[imageBuilderAliasKey] != alias {
+		return fmt.Errorf("existing instance %s is not an owned builder for %s", name, alias)
+	}
+	if instance.StatusCode != api.Stopped {
+		return fmt.Errorf("previous image builder %s is %s; wait for it to stop or inspect it on the host", name, instance.StatusCode)
+	}
+	generation, err := removalGeneration(instance)
+	if err != nil {
+		return err
+	}
+	status, err := verifiedLifecycleState(client, name)
+	if err != nil {
+		return err
+	}
+	if status != api.Stopped {
+		return fmt.Errorf("previous image builder %s no longer reports a stopped runtime", name)
+	}
+	operations, err := client.GetOperations()
+	if err != nil {
+		return fmt.Errorf("check operations before replacing builder %s: %w", name, err)
+	}
+	if err := checkActiveLifecycleOperations(operations, name); err != nil {
+		return err
+	}
+	for _, op := range operations {
+		// Incus can report a publish as "Downloading image" without
+		// identifying its source instance in the operation resources.
+		if !op.StatusCode.IsFinal() && isImagePublication(op.Description) {
+			return fmt.Errorf("cannot replace builder %s while Incus image operation %s is active", name, op.ID)
+		}
+	}
+	current, _, err := client.GetInstance(name)
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("recheck builder %s before deletion: %w", name, err)
+	}
+	currentGeneration, err := removalGeneration(current)
+	if err != nil {
+		return err
+	}
+	if currentGeneration != generation || current.StatusCode != api.Stopped || current.Config[imageBuilderAliasKey] != alias {
+		return fmt.Errorf("previous image builder %s changed during verification", name)
+	}
+	op, err := client.DeleteInstance(name)
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("submit deletion of previous image builder %s: %w", name, err)
+	}
+	if err := waitLifecycleOperation(client, op.Get().ID, name, "delete previous builder"); err != nil {
+		return err
+	}
+	return requireAbsentInstance(client, name)
+}
+
+func isImagePublication(description string) bool {
+	switch description {
+	case "Downloading image", "Creating image", "Publishing image":
+		return true
+	default:
+		return false
 	}
 }
 
