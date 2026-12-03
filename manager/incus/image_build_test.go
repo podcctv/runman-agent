@@ -124,6 +124,93 @@ type stoppedBuilderTestClient struct {
 	deletes  int
 }
 
+type builderStopTestClient struct {
+	stoppedBuilderTestClient
+	stops        []bool
+	synced       bool
+	graceful     *api.Operation
+	waitErr      error
+	afterFailure func(*builderStopTestClient)
+}
+
+func (c *builderStopTestClient) UpdateInstanceState(_ string, request api.InstanceStatePut, _ string) (incus.Operation, error) {
+	c.stops = append(c.stops, request.Force)
+	if request.Force {
+		c.state = &api.InstanceState{StatusCode: api.Stopped}
+		return removalTestOperation{id: "forced"}, nil
+	}
+	return removalTestOperation{id: "graceful"}, nil
+}
+
+func (c *builderStopTestClient) ExecInstance(_ string, request api.InstanceExecPost, _ *incus.InstanceExecArgs) (incus.Operation, error) {
+	if len(request.Command) != 1 || request.Command[0] != "sync" {
+		return nil, errors.New("expected builder sync")
+	}
+	c.synced = true
+	return removalTestOperation{id: "sync"}, nil
+}
+
+func (c *builderStopTestClient) GetOperationWait(id string, _ int) (*api.Operation, string, error) {
+	if id == "graceful" {
+		if c.afterFailure != nil {
+			c.afterFailure(c)
+		}
+		return c.graceful, "", c.waitErr
+	}
+	return &api.Operation{StatusCode: api.Success}, "", nil
+}
+
+func TestStopPreparedImageBuilder(t *testing.T) {
+	const alias = "alpine/amd64/ready-security-v1"
+	name := imageBuilderName(alias)
+	for _, test := range []struct {
+		name         string
+		waitErr      error
+		afterFailure func(*builderStopTestClient)
+		wantForce    bool
+	}{
+		{name: "confirmed graceful shutdown timeout", wantForce: true},
+		{name: "unknown operation result", waitErr: context.DeadlineExceeded},
+		{name: "builder PID changed", afterFailure: func(c *builderStopTestClient) {
+			c.state = &api.InstanceState{StatusCode: api.Running, Pid: 9001}
+		}},
+		{name: "builder generation changed", afterFailure: func(c *builderStopTestClient) {
+			c.instance.Config["volatile.uuid"] = "df349b0c-d182-4d6b-a731-8361338519f0"
+		}},
+		{name: "new stop in progress", afterFailure: func(c *builderStopTestClient) {
+			c.operations = []api.Operation{{StatusCode: api.Running, Description: "Stopping instance"}}
+		}},
+		{name: "image publish in progress", afterFailure: func(c *builderStopTestClient) {
+			c.operations = []api.Operation{{StatusCode: api.Running, Description: "Downloading image"}}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &builderStopTestClient{
+				stoppedBuilderTestClient: stoppedBuilderTestClient{
+					lifecycleTestClient: lifecycleTestClient{state: &api.InstanceState{StatusCode: api.Running, Pid: 9000}},
+					instance: &api.Instance{Type: string(api.InstanceTypeContainer), InstancePut: api.InstancePut{
+						Config: map[string]string{"volatile.uuid": originalGeneration, imageBuilderAliasKey: alias},
+					}},
+				},
+				graceful: &api.Operation{
+					StatusCode: api.Failure,
+					Err:        `Failed shutting down instance, status is "Running": context deadline exceeded`,
+				},
+				waitErr:      test.waitErr,
+				afterFailure: test.afterFailure,
+			}
+			err := stopPreparedImageBuilder(context.Background(), client, name, alias, originalGeneration)
+			if test.wantForce {
+				if err != nil || len(client.stops) != 2 || client.stops[0] || !client.stops[1] || !client.synced {
+					t.Fatalf("expected graceful stop, sync and one forced stop, got %v, sync=%t, err=%v", client.stops, client.synced, err)
+				}
+			} else if err == nil || len(client.stops) != 1 || client.stops[0] || client.synced {
+				t.Fatalf("unexpected forced stop or sync: %v, sync=%t, err=%v", client.stops, client.synced, err)
+			}
+		})
+	}
+}
+
 func (c *stoppedBuilderTestClient) GetInstance(string) (*api.Instance, string, error) {
 	if c.instance == nil {
 		return nil, "", api.StatusErrorf(http.StatusNotFound, "missing builder")

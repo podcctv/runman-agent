@@ -157,6 +157,16 @@ func submitInstanceState(client incus.InstanceServer, name string, request api.I
 	return waitLifecycleOperation(client, op.Get().ID, name, request.Action)
 }
 
+type lifecycleOperationResultError struct {
+	action, name, id string
+	result           *api.Operation
+}
+
+func (e *lifecycleOperationResultError) Error() string {
+	return fmt.Sprintf("Incus %s of %s (operation %s) returned %s (%d): %s",
+		e.action, e.name, e.id, e.result.Status, e.result.StatusCode, e.result.Err)
+}
+
 func waitLifecycleOperation(client incus.InstanceServer, id, name, action string) error {
 	// The HTTP request context bounds the wait without cancelling the Incus
 	// operation. A caller can use the operation ID to inspect it later.
@@ -165,8 +175,7 @@ func waitLifecycleOperation(client incus.InstanceServer, id, name, action string
 		return fmt.Errorf("wait for Incus %s of %s (operation %s): %w", action, name, id, err)
 	}
 	if result.StatusCode != api.Success {
-		return fmt.Errorf("Incus %s of %s (operation %s) returned %s (%d): %s",
-			action, name, id, result.Status, result.StatusCode, result.Err)
+		return &lifecycleOperationResultError{action: action, name: name, id: id, result: result}
 	}
 	return nil
 }

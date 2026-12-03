@@ -920,9 +920,19 @@ resolv_conf:
 	}
 
 	cleanupBuilder = false
-	if err := m.stopVM(ctx, builderName, false); err != nil {
+	stopCtx, cancelStop := context.WithTimeout(ctx, lifecycleTimeout)
+	stopClient, err := m.connectProvisioning(stopCtx)
+	if err != nil {
+		cancelStop()
+		return fmt.Errorf("connect to stop image builder %s: %w", builderName, err)
+	}
+	err = stopPreparedImageBuilder(stopCtx, stopClient, builderName, readyAlias, generation)
+	stopClient.Disconnect()
+	cancelStop()
+	if err != nil {
 		return err
 	}
+	log.Printf("[Incus] Publishing image %s from builder %s", readyAlias, builderName)
 
 	op, err = client.CreateImage(api.ImagesPost{
 		Source: &api.ImagesPostSource{
