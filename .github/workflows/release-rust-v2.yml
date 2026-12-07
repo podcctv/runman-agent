@@ -16,6 +16,7 @@ on:
       - "proto/agent.proto"
       - "src/**"
       - "scripts/**"
+      - "tests/cloudhv_kvm.sh"
       - "images/**"
       - "install-rust-v2.sh"
       - "README-RUST-V2.md"
