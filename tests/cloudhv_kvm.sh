@@ -9,6 +9,7 @@ if [ ! -c /dev/kvm ]; then
     exit 0
 fi
 
+sudo apt-get update
 sudo apt-get install -y --no-install-recommends qemu-utils cloud-image-utils fdisk zstd
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
