@@ -526,16 +526,13 @@ impl Net {
                 proto.as_str()
             );
             if self.v6 == V6Mode::Snat {
-                let elems6 = elements(
-                    forwards
-                        .iter()
-                        .filter(|f| f.proto == proto)
-                        .filter_map(|f| {
-                            f.target6.map(|target| {
-                                format!("{} : {} . {}", f.host_port, target, f.guest_port)
-                            })
-                        }),
-                );
+                let elems6 = elements(forwards.iter().filter(|f| f.proto == proto).filter_map(
+                    |f| {
+                        f.target6.map(|target| {
+                            format!("{} : {} . {}", f.host_port, target, f.guest_port)
+                        })
+                    },
+                ));
                 let _ = writeln!(
                     r,
                     "  map fwd6_{} {{ type inet_service : ipv6_addr . inet_service;{elems6} }}",
