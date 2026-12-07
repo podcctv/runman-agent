@@ -81,6 +81,7 @@ pub struct Forward {
     pub proto: L4Proto,
     pub host_port: u16,
     pub target: Ipv4Addr,
+    pub target6: Option<Ipv6Addr>,
     pub guest_port: u16,
 }
 
@@ -524,6 +525,23 @@ impl Net {
                 "  map fwd_{} {{ type inet_service : ipv4_addr . inet_service;{elems} }}",
                 proto.as_str()
             );
+            if self.v6 == V6Mode::Snat {
+                let elems6 = elements(
+                    forwards
+                        .iter()
+                        .filter(|f| f.proto == proto)
+                        .filter_map(|f| {
+                            f.target6.map(|target| {
+                                format!("{} : {} . {}", f.host_port, target, f.guest_port)
+                            })
+                        }),
+                );
+                let _ = writeln!(
+                    r,
+                    "  map fwd6_{} {{ type inet_service : ipv6_addr . inet_service;{elems6} }}",
+                    proto.as_str()
+                );
+            }
         }
         let _ = writeln!(
             r,
@@ -537,6 +555,16 @@ impl Net {
             r,
             "    fib daddr type local dnat ip to udp dport map @fwd_udp"
         );
+        if self.v6 == V6Mode::Snat {
+            for proto in [L4Proto::Tcp, L4Proto::Udp] {
+                let _ = writeln!(
+                    r,
+                    "    fib daddr type local dnat ip6 to {} dport map @fwd6_{}",
+                    proto.as_str(),
+                    proto.as_str()
+                );
+            }
+        }
         let _ = writeln!(r, "  }}");
         // Connections made by the host itself to its own public address.
         let _ = writeln!(
@@ -551,6 +579,16 @@ impl Net {
             r,
             "    fib daddr type local dnat ip to udp dport map @fwd_udp"
         );
+        if self.v6 == V6Mode::Snat {
+            for proto in [L4Proto::Tcp, L4Proto::Udp] {
+                let _ = writeln!(
+                    r,
+                    "    fib daddr type local dnat ip6 to {} dport map @fwd6_{}",
+                    proto.as_str(),
+                    proto.as_str()
+                );
+            }
+        }
         let _ = writeln!(r, "  }}");
         let _ = writeln!(
             r,
@@ -564,6 +602,10 @@ impl Net {
         );
         if self.v6 == V6Mode::Snat {
             let _ = writeln!(r, "    ip6 saddr {sub6} ip6 daddr != {sub6} masquerade");
+            let _ = writeln!(
+                r,
+                "    ip6 saddr {sub6} ip6 daddr {sub6} ct status dnat masquerade"
+            );
         }
         let _ = writeln!(r, "  }}");
         let _ = writeln!(
@@ -816,14 +858,51 @@ mod tests {
             proto: L4Proto::Tcp,
             host_port: 22022,
             target: inst[0].addrs.ipv4,
+            target6: inst[0].addrs.ipv6,
             guest_port: 22,
         }];
         let r = n.ruleset(&inst, &fw);
         assert!(r.contains("elements = { 22022 : 10.91.0.2 . 22 }"), "{r}");
+        assert!(
+            r.contains("map fwd6_tcp { type inet_service : ipv6_addr . inet_service; elements = { 22022 : fd91:cafe:cafe:10::2 . 22 }; }"),
+            "{r}"
+        );
+        assert_eq!(
+            r.matches("fib daddr type local dnat ip6 to tcp dport map @fwd6_tcp")
+                .count(),
+            2,
+            "{r}"
+        );
+        assert_eq!(
+            r.matches("fib daddr type local dnat ip6 to udp dport map @fwd6_udp")
+                .count(),
+            2,
+            "{r}"
+        );
+        assert!(
+            r.contains("ip6 saddr fd91:cafe:cafe:10::/64 ip6 daddr fd91:cafe:cafe:10::/64 ct status dnat masquerade"),
+            "{r}"
+        );
         assert!(r.contains("\"rv0\" . 10.91.0.2"));
         assert!(r.contains("\"rv0\" . fd91:cafe:cafe:10::2"));
         assert!(r.contains("\"rv0\" . 203.0.113.9"), "{r}");
         assert!(r.contains("map fwd_udp { type inet_service : ipv4_addr . inet_service; }"));
+    }
+
+    #[test]
+    fn ipv6_port_forwards_are_only_enabled_for_snat_mode() {
+        let n = Net::from_config(&cfg("none", "")).unwrap();
+        let fw = vec![Forward {
+            proto: L4Proto::Tcp,
+            host_port: 22022,
+            target: Ipv4Addr::new(10, 91, 0, 2),
+            target6: None,
+            guest_port: 22,
+        }];
+
+        let r = n.ruleset(&[], &fw);
+        assert!(!r.contains("fwd6_tcp"), "{r}");
+        assert!(!r.contains("dnat ip6 to"), "{r}");
     }
 
     #[test]
