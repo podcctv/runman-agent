@@ -1,0 +1,53 @@
+name: Publish verified Runman image batch 52638036252
+on:
+  push:
+    branches: [ops/images-promote-52638036252]
+    paths: ['.github/workflows/promote-images-52638036252.yml', 'ops/roll-images-52638036252.py']
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: images-refs/heads/main
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.repository == 'podcctv/runman-agent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check tested tree and fetch pinned artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/52638036252 --jq '.conclusion')" = success
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/52638036252 --jq '.head_sha')" = ea59172c9baf186d7d7682bb44eb17b7fee5bd46
+          for commit in 4cf7deff4059e6fc490ee3f75ead7030eaa31dd6 ea59172c9baf186d7d7682bb44eb17b7fee5bd46; do
+            test "$(gh api repos/$GITHUB_REPOSITORY/git/commits/$commit --jq '.tree.sha')" = c73f9c0ddc36d8f32e95f54c797d1b472715fedc
+          done
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/18195175097/zip > checked.zip
+          echo '4cf4972c3f6d106e54b4fd41bbe6152efdfd6fe7e315ae8798ec17f58a1d6809  checked.zip' | sha256sum -c -
+          unzip -q checked.zip -d dist
+          echo 'f70a3c890af5f1164e7c5809b22ecc8429f6bf477d39dd1d130d11aaef5cfdbf  images/manifest.sh' | sha256sum -c -
+          gh release download images -D rollback
+          (cd rollback; sha256sum -c - <<'SHA'
+          c44a7734c2ef9002ada96797b8ace2babaed792f9a5cbea8cefce7f4dd8ab6ab  images.json
+          ddc8069b1c8104fd8ff1c2f9a02f3c5da5de50b8636663c47f938dbf4d8096e1  rootfs-alpine-amd64.tar.zst
+          6edee8bf80d6244e0c21850a7e4db560ed677b65f48103c177b93be97ec9e47f  rootfs-alpine-arm64.tar.zst
+          e55bea4d84535beb19b26bc9dca9d363e0455bd68598bd0718a1f0906bb72e58  rootfs-debian-amd64.tar.zst
+          bb2a32e49f7e519f784d2cfdd6c2a5f82b65bfc5800a5a24aaa8f8df5aba5c8f  rootfs-debian-arm64.tar.zst
+          SHA
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rollback-images-455371621
+          path: rollback/
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+      - name: Stage, switch and verify all five assets
+        run: python3 ops/roll-images-52638036252.py
