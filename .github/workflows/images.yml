@@ -6,19 +6,30 @@ name: Images
 on:
   schedule:
     - cron: "0 3 * * 1" # weekly, for security updates
+    - cron: "0 3 * * 0" # Sunday rehearsal, never publish
   push:
-    branches: [main]
+    branches: [main, "ci/images-*"]
     paths: ["images/**", ".github/workflows/images.yml"]
   workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish the rolling release from main
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: images
+  group: images-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # Test branches exercise normal project CI without triggering the release workflows.
+  project-ci:
+    if: startsWith(github.ref, 'refs/heads/ci/images-')
+    uses: ./.github/workflows/ci.yml
+
   build:
     strategy:
       fail-fast: false
@@ -31,35 +42,72 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test Alpine policy
+        if: matrix.distro == 'alpine'
+        run: bash images/test-alpine.sh
       - name: Tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mmdebstrap debian-archive-keyring zstd
       - name: Build
         run: sudo bash images/build.sh ${{ matrix.distro }} ${{ matrix.arch }} dist "$(date -u +%Y%m%d).${{ github.run_number }}"
+      - name: Verify native Alpine archive and sshd configuration
+        if: matrix.distro == 'alpine'
+        run: sudo bash images/test-native.sh dist/rootfs-alpine-${{ matrix.arch }}.tar.zst
       - uses: actions/upload-artifact@v4
         with:
           name: rootfs-${{ matrix.distro }}-${{ matrix.arch }}
           path: dist/*
           retention-days: 3
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: rootfs-*
+          merge-multiple: true
+      - name: Validate images and assemble manifest
+        run: bash images/manifest.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-images
+          path: |
+            dist/images.json
+            dist/rootfs-*.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: verify
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'schedule' && github.event.schedule == '0 3 * * 1') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish))
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: checked-images
           path: dist
-          merge-multiple: true
-      - name: Manifest
-        run: |
-          cd dist
-          jq -s '{version: 1, images: .}' rootfs-*.json > images.json
-          jq -c '.images[] | {id, arch, serial, size}' images.json
       - name: Publish
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           cd dist
+          jq -er '.images | select(length == 4) | .[] | "\(.sha256)  \(.file)"' images.json | sha256sum -c --strict -
           gh release delete images --yes --cleanup-tag 2>/dev/null || true
           gh release create images images.json rootfs-*.tar.zst \
             --title "Instance images" --latest=false --target "${{ github.sha }}" \

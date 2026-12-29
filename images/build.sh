@@ -21,8 +21,7 @@ SERIAL="${4:-$(date -u +%Y%m%d)}"
 DEBIAN_SUITE=trixie
 DEBIAN_MIRROR=http://deb.debian.org/debian
 ALPINE_MIRROR=https://dl-cdn.alpinelinux.org/alpine
-# Keep in sync with the production alpine-base Runman feed security gate.
-ALPINE_OPENSSH_FIXED_VERSION=10.3_p1-r2
+IMAGE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 case "$ARCH" in amd64|arm64) ;; *) echo "unsupported arch $ARCH" >&2; exit 1 ;; esac
@@ -95,9 +94,14 @@ EOF
 }
 
 build_alpine() {
+    # shellcheck source=images/alpine-guard.sh
+    source "$IMAGE_DIR/alpine-guard.sh"
+    load_alpine_policy "$IMAGE_DIR/alpine.lock"
     local aarch version file sha
     aarch=$([ "$ARCH" = amd64 ] && echo x86_64 || echo aarch64)
-    local rel="$ALPINE_MIRROR/latest-stable/releases/$aarch"
+    [[ $(uname -m) == "$aarch" ]] || { echo "Native $aarch runner required" >&2; exit 1; }
+    local branch="v$ALPINE_BRANCH"
+    local rel="$ALPINE_MIRROR/$branch/releases/$aarch"
     curl -fsSL "$rel/latest-releases.yaml" -o "$WORK/releases.yaml"
     # The minirootfs entry of latest-releases.yaml (entries start with "-").
     read -r version file sha < <(awk '
@@ -107,28 +111,18 @@ build_alpine() {
         $1 == "file:" { f = $2 }
         $1 == "sha256:" && fl == "alpine-minirootfs" { print v, f, $2; exit }' "$WORK/releases.yaml")
     [ -n "$file" ] || { echo "minirootfs not found in latest-releases.yaml" >&2; exit 1; }
+    check_alpine_release "$version" "$aarch" "$file" "$sha"
     log "Alpine $version minirootfs ($aarch)"
     curl -fsSL "$rel/$file" -o "$WORK/mini.tar.gz"
     echo "$sha  $WORK/mini.tar.gz" | sha256sum -c --quiet -
     tar -xzf "$WORK/mini.tar.gz" -C "$ROOT" --numeric-owner
 
-    local branch="v${version%.*}"
     printf '%s\n' "$ALPINE_MIRROR/$branch/main" "$ALPINE_MIRROR/$branch/community" > "$ROOT/etc/apk/repositories"
     cp /etc/resolv.conf "$ROOT/etc/resolv.conf"
     # Refresh the minirootfs packages before adding sshd so the published
     # template carries current security fixes from the selected stable branch.
     chroot "$ROOT" apk upgrade -U -a >/dev/null
     chroot "$ROOT" apk add --no-cache openrc openssh busybox-openrc ifupdown-ng curl ca-certificates bash nano >/dev/null
-    local openssh_version
-    openssh_version=$(awk '
-        /^P:openssh-server$/ { wanted=1; next }
-        wanted && /^V:/ { print substr($0, 3); exit }
-        wanted && /^[A-Z]:/ { wanted=0 }
-    ' "$ROOT/lib/apk/db/installed")
-    if [ "$openssh_version" != "$ALPINE_OPENSSH_FIXED_VERSION" ]; then
-        echo "OpenSSH server package is '$openssh_version'; expected '$ALPINE_OPENSSH_FIXED_VERSION'. Refusing to publish this image." >&2
-        exit 1
-    fi
     # Container mode: OpenRC skips kernel/hardware services; no gettys (the
     # console is reached through the agent).
     sed -i 's/^#\?rc_sys=.*/rc_sys="lxc"/' "$ROOT/etc/rc.conf"
@@ -142,6 +136,7 @@ build_alpine() {
     echo localhost > "$ROOT/etc/hostname"
     : > "$ROOT/etc/resolv.conf"
     rm -rf "$ROOT"/var/cache/apk/* "$ROOT"/tmp/*
+    check_alpine_rootfs "$ROOT" "$aarch"
     NAME="Alpine Linux $version"
     STOP_SIGNAL="SIGUSR2"
 }
