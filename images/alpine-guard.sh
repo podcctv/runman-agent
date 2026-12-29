@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by build.sh. Never source the lock as shell code or derive the
 # expected version from the candidate rootfs.
 load_alpine_policy() {

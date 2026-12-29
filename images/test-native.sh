@@ -14,5 +14,6 @@ mkdir -p "$root/run/sshd"
 chroot "$root" /usr/bin/ssh-keygen -A
 chroot "$root" /usr/sbin/sshd -t
 chroot "$root" /usr/sbin/sshd -T > "$root/tmp/sshd-effective"
-grep -Fx 'permitrootlogin yes' "$root/tmp/sshd-effective"
-grep -Fx 'passwordauthentication yes' "$root/tmp/sshd-effective"
+# OpenSSH versions differ in the casing of directive names in sshd -T.
+grep -Fxi 'permitrootlogin yes' "$root/tmp/sshd-effective"
+grep -Fxi 'passwordauthentication yes' "$root/tmp/sshd-effective"

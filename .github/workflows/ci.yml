@@ -71,7 +71,7 @@ jobs:
       - name: Installer
         run: |
           sudo apt-get install -y -qq shellcheck
-          shellcheck -S style install-rust-v2.sh images/build.sh scripts/runman-update-guard.sh \
+          shellcheck -S style install-rust-v2.sh images/build.sh images/alpine-guard.sh scripts/runman-update-guard.sh \
             tests/with_wireguard_peer.sh tests/test_update_systemd.sh
           bash install-rust-v2.sh --help >/dev/null
           bash install-rust-v2.sh --help | grep -q -- '--repair-rfw'
