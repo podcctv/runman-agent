@@ -233,6 +233,12 @@ async fn agent_main() -> Result<()> {
         #[cfg(target_os = "linux")]
         BackendKind::Container => {
             let rt = Arc::new(Runtime::new(Options::from_config(&cfg))?.with_config(store.clone()));
+            let network = cfg.network.clone();
+            tokio::spawn(async move {
+                for warning in runman_agent::detect::ipv6_warnings(&network).await {
+                    tracing::warn!("{warning}");
+                }
+            });
             if verify_update {
                 rt.init().await?;
             }

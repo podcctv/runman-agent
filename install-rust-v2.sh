@@ -1608,9 +1608,11 @@ Usage: install.sh [options]
   --ipv6 MODE             auto (default), none, snat or subnet
   --ipv6-prefix CIDR      Prefix for --ipv6 subnet, e.g. 2001:db8:1:2::/64
   --ipv6-uplink IFACE     Interface where that prefix is on-link (NDP proxy);
-                          omit when the prefix is routed to this host
+                          omit for a routed prefix on a fresh install
   --ipv6-pool IP,IP,...   Optional ordered list of exact IPv6 addresses from the
-                          subnet prefix; one address is assigned per instance slot
+                          subnet prefix; one address is assigned per instance slot.
+                          Subnet upgrades keep the existing pool and uplink when
+                          omitted. To clear either, edit [network] in config.toml.
   --bandwidth MBPS        Correct the measured uplink bandwidth reported to the
                           platform (default: report the speed test)
   --no-rfw                Do not install the rfw firewall
@@ -1682,16 +1684,16 @@ case "$IPV6" in
         [ -z "$IPV6_UPLINK" ] || [[ "$IPV6_UPLINK" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || die "invalid --ipv6-uplink"
         if [ -n "$IPV6_POOL" ]; then
             command -v python3 >/dev/null 2>&1 || die "python3 is required to validate --ipv6-pool"
-            IPV6_POOL=$(python3 - "$IPV6_PREFIX" "$IPV6_POOL" <<'PY'
-import ipaddress, sys
+            IPV6_POOL=$(python3 - "$IPV6_PREFIX" "$IPV6_POOL" /proc/net/if_inet6 <<'PY'
+import ipaddress, pathlib, sys
 
 try:
     prefix = ipaddress.ip_network(sys.argv[1], strict=False)
-    if prefix.version != 6:
-        raise ValueError("prefix must be IPv6")
+    if prefix.version != 6 or prefix.prefixlen > 96:
+        raise ValueError("expected an IPv6 /96 or larger subnet")
     raw = sys.argv[2].split(",")
-    if any(not item.strip() for item in raw):
-        raise ValueError("pool contains an empty address")
+    if any(not item.strip() or "%" in item for item in raw):
+        raise ValueError("pool contains an empty address or scope ID")
     addresses = [ipaddress.ip_address(item.strip()) for item in raw]
     if any(address.version != 6 for address in addresses):
         raise ValueError("pool entries must be IPv6 addresses")
@@ -1702,8 +1704,15 @@ try:
             raise ValueError(f"{address} is outside {prefix}")
         if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local:
             raise ValueError(f"{address} is not a usable unicast address")
+    # Includes deprecated addresses and every interface in the host namespace.
+    # Never unbind an address automatically: it may carry the management session.
+    host = {ipaddress.IPv6Address(int(line.split()[0], 16))
+            for line in pathlib.Path(sys.argv[3]).read_text().splitlines() if line.strip()}
+    if host.intersection(addresses):
+        raise ValueError("pool overlaps host IPv6 addresses; reserve the host address and "
+                         "release confirmed guest aliases from live and persistent host settings first")
     print(",".join(str(address) for address in addresses))
-except ValueError as exc:
+except (OSError, ValueError) as exc:
     print(f"invalid --ipv6-pool: {exc}", file=sys.stderr)
     raise SystemExit(1)
 PY
@@ -1803,6 +1812,29 @@ PY
     log "GitHub release download failed for $asset; trying the pinned source mirror"
     curl -4 -fsSL --retry 3 --connect-timeout 20 -o "$destination" \
         "https://cdn.jsdelivr.net/gh/podcctv/runman-agent@$source_ref/$source_path"
+}
+
+# Use the mode that will actually be installed for both confirmation and the
+# post-import checks. The second snapshot may contain newly created guests.
+migration_network_preflight() {
+    if [ "$IPV6" = auto ]; then
+        migration_ipv6_mode=$(sed -n 's/^ipv6_mode = "\([^"]*\)"$/\1/p' "$MIGRATION_DIR/config.toml")
+    else
+        migration_ipv6_mode=$IPV6
+    fi
+    case "$migration_ipv6_mode" in
+        none|snat|subnet) ;;
+        *) die "cannot determine the effective migration IPv6 mode" ;;
+    esac
+    if [ -n "$IPV6_POOL" ]; then
+        python3 - "$MIGRATION_DIR/manifest.json" "$IPV6_POOL" <<'PY' || die "cannot fit migration into the IPv6 pool"
+import json, pathlib, sys
+
+guests = json.loads(pathlib.Path(sys.argv[1]).read_bytes())["instances"]
+if len(guests) > len(sys.argv[2].split(",")):
+    raise SystemExit(f"--ipv6-pool needs at least {len(guests)} addresses for this migration")
+PY
+    fi
 }
 
 prepare_go_migration() {
@@ -1926,7 +1958,7 @@ prepare_go_migration() {
     migration_choose_error_states "$go_config"
     WEB_LISTEN=$(cat "$MIGRATION_DIR/web-listen")
     migration_ipv4=$(sed -n 's/^ipv4_subnet = "\([^"]*\)"$/\1/p' "$MIGRATION_DIR/config.toml")
-    migration_ipv6_mode=$(sed -n 's/^ipv6_mode = "\([^"]*\)"$/\1/p' "$MIGRATION_DIR/config.toml")
+    migration_network_preflight
     cp -a "$MIGRATION_DIR/config.toml" "$MIGRATION_DIR/rust-config.toml"
     printf 'Go -> Rust v2 lossy migration\nCreated: %s\nBackend: %s\nImage policy: all guests are rebuilt as Alpine; Debian source guests are converted to Alpine.\n' \
         "$(date -Is)" "$MIGRATION_BACKEND" > "$MIGRATION_DIR/README.txt"
@@ -2041,7 +2073,7 @@ PY
     MIGRATION_BACKEND=$(cat "$MIGRATION_DIR/source-backend")
     WEB_LISTEN=$(cat "$MIGRATION_DIR/web-listen")
     migration_ipv4=$(sed -n 's/^ipv4_subnet = "\([^"]*\)"$/\1/p' "$MIGRATION_DIR/config.toml")
-    migration_ipv6_mode=$(sed -n 's/^ipv6_mode = "\([^"]*\)"$/\1/p' "$MIGRATION_DIR/config.toml")
+    migration_network_preflight
     cp -a "$MIGRATION_DIR/config.toml" "$MIGRATION_DIR/rust-config.toml"
     printf 'Go -> Rust v2 lossy migration\nCreated: %s\nBackend: %s\n' \
         "$(date -Is)" "$MIGRATION_BACKEND" > "$MIGRATION_DIR/README.txt"
@@ -2115,8 +2147,8 @@ uninstall() {
     for tool in iptables ip6tables; do
         command -v "$tool" >/dev/null 2>&1 || continue
         for chain in RUNMAN_RS_CLIMIT RUNMAN_RS_RFW_ABUSE; do
-            if "$tool" -w -t filter -S "$chain" 2>/dev/null | grep -Fq \
-                -e runman-agent-rs-v2 -e runman-agent-rs-v2-abuse; then
+            if "$tool" -w -t filter -S "$chain" 2>/dev/null | grep -F \
+                -e runman-agent-rs-v2 -e runman-agent-rs-v2-abuse >/dev/null; then
                 while "$tool" -w -t filter -C FORWARD -j "$chain" 2>/dev/null; do
                     "$tool" -w -t filter -D FORWARD -j "$chain" 2>/dev/null || break
                 done
@@ -2347,8 +2379,8 @@ configure_existing_ipv6_network() {
     local tmp stamp backup
     tmp=$(mktemp "$CONFIG_DIR/.config.toml.ipv6-tmp.XXXXXXXX") \
         || die "could not create a temporary config file"
-    if ! python3 - "$CONFIG" "$tmp" "$IPV6" "$IPV6_PREFIX" "$IPV6_UPLINK" "$IPV6_POOL" <<'PY'
-import json, pathlib, re, sys
+    if ! python3 - "$CONFIG" "$tmp" "$IPV6" "$IPV6_PREFIX" "$IPV6_UPLINK" "$IPV6_POOL" "$DATA_DIR" <<'PY'
+import ipaddress, json, pathlib, re, sys, uuid
 
 try:
     import tomllib
@@ -2356,17 +2388,79 @@ except ImportError:
     print("Python 3.11 or newer is required to update config.toml", file=sys.stderr)
     raise SystemExit(1)
 
-source, destination, mode, prefix, uplink, raw_pool = sys.argv[1:]
+source, destination, mode, prefix, uplink, raw_pool, default_data_dir = sys.argv[1:]
 path = pathlib.Path(source)
 raw = path.read_text(encoding="utf-8")
 config = tomllib.loads(raw)
 if "network" in config and not isinstance(config["network"], dict):
     raise SystemExit("config.toml [network] must be a table")
 
-updates = {"ipv6_mode": mode, "ipv6_pool": raw_pool.split(",") if raw_pool else []}
+def check_slots(data_dir, capacity):
+    # The Rust allocator indexes the pool by stable slot, including stopped
+    # guests. Deletions leave holes, so counting records is insufficient.
+    instances = pathlib.Path(data_dir) / "instances"
+    if instances.is_symlink():
+        raise SystemExit("cannot validate IPv6 slots through a symlinked instances directory")
+    try:
+        entries = list(instances.iterdir())
+    except FileNotFoundError:
+        return
+    slots = set()
+    for entry in entries:
+        try:
+            uuid.UUID(entry.name)
+        except ValueError:
+            continue
+        record = entry / "instance.json"
+        if entry.is_symlink() or record.is_symlink() or not record.is_file():
+            raise SystemExit(f"cannot verify IPv6 slot from {record}")
+        try:
+            guest = json.loads(record.read_bytes())
+        except (OSError, ValueError):
+            raise SystemExit(f"cannot read IPv6 slot from {record}") from None
+        if (not isinstance(guest, dict) or guest.get("id") != entry.name
+                or type(guest.get("builder", False)) is not bool):
+            raise SystemExit(f"invalid instance record: {record}")
+        if guest.get("builder"):
+            continue
+        idx = guest.get("idx")
+        if type(idx) is not int or idx < 0 or idx in slots:
+            raise SystemExit(f"invalid or duplicate instance slot: {record}")
+        slots.add(idx)
+    highest = max(slots, default=-1)
+    if highest >= capacity:
+        raise SystemExit(f"--ipv6-pool needs at least {highest + 1} addresses for existing slot {highest}")
+
+network = config.setdefault("network", {})
+updates = {"ipv6_mode": mode}
 if mode == "subnet":
+    # An omitted pool must never switch an assigned-address node to an
+    # unrestricted prefix. Leave the existing array (including comments) intact.
+    pool = raw_pool.split(",") if raw_pool else network.get("ipv6_pool", [])
+    try:
+        subnet = ipaddress.IPv6Network(prefix, strict=False)
+        if subnet.prefixlen > 96:
+            raise ValueError("Runman needs a /96 or larger subnet")
+        if not isinstance(pool, list) or not all(isinstance(ip, str) and "%" not in ip for ip in pool):
+            raise ValueError("expected an array of IPv6 addresses")
+        addresses = [ipaddress.IPv6Address(ip) for ip in pool]
+        if len(set(addresses)) != len(addresses):
+            raise ValueError("duplicate IPv6 addresses")
+        for ip in addresses:
+            if ip not in subnet or ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+                raise ValueError(f"{ip} is not usable in {subnet}")
+    except ValueError as exc:
+        raise SystemExit(f"check --ipv6-prefix and supply a compatible --ipv6-pool: {exc}") from None
+    if pool:
+        check_slots(config.get("data_dir", default_data_dir), len(pool))
+    if raw_pool:
+        updates["ipv6_pool"] = pool
     updates["ipv6_prefix"] = prefix
-    updates["ipv6_ndp_uplink"] = uplink
+    if uplink or network.get("ipv6_mode") != "subnet":
+        updates["ipv6_ndp_uplink"] = uplink
+else:
+    updates["ipv6_pool"] = []
+
 literal = lambda value: json.dumps(value, ensure_ascii=False)
 lines = raw.splitlines()
 section = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
@@ -2393,19 +2487,24 @@ if end is None:
     end = len(lines)
 
 updated = set()
-for index in range(start + 1, end):
+for index in range(end - 1, start, -1):
     match = key_line.match(lines[index])
     if match and match.group(1) in updates:
         key = match.group(1)
-        lines[index] = f"{key} = {literal(updates[key])}"
+        stop = index + 1
+        if key == "ipv6_pool" and isinstance(network.get(key), list):
+            # A TOML array may span multiple lines, with ']' inside comments.
+            while stop < end and "]" not in lines[stop - 1].split("#", 1)[0]:
+                stop += 1
+        lines[index:stop] = [f"{key} = {literal(updates[key])}"]
+        end -= stop - index - 1
         updated.add(key)
 missing = [f"{key} = {literal(value)}" for key, value in updates.items() if key not in updated]
 lines[end:end] = missing
 result = "\n".join(lines) + ("\n" if raw.endswith("\n") or lines else "")
-parsed = tomllib.loads(result)
-for key, value in updates.items():
-    if parsed["network"].get(key) != value:
-        raise SystemExit(f"failed to update [network].{key}")
+network.update(updates)
+if tomllib.loads(result) != config:
+    raise SystemExit("IPv6 update would change unrelated config.toml settings")
 pathlib.Path(destination).write_text(result, encoding="utf-8")
 PY
     then
@@ -2419,11 +2518,15 @@ PY
     fi
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     backup="$CONFIG.before-ipv6.$stamp"
-    [ ! -e "$backup" ] || { rm -f -- "$tmp"; die "refusing to overwrite config backup: $backup"; }
-    cp -a -- "$CONFIG" "$backup"
-    chmod --reference="$CONFIG" "$tmp"
-    chown --reference="$CONFIG" "$tmp"
-    mv -f -- "$tmp" "$CONFIG"
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+        rm -f -- "$tmp"
+        die "refusing to overwrite config backup: $backup"
+    fi
+    if ! cp -a -- "$CONFIG" "$backup" || ! chmod --reference="$CONFIG" "$tmp" \
+        || ! chown --reference="$CONFIG" "$tmp" || ! mv -f -- "$tmp" "$CONFIG"; then
+        rm -f -- "$tmp"
+        die "could not back up and install the IPv6 network configuration"
+    fi
     log "updated IPv6 network settings; prior config saved at $backup"
 }
 
@@ -2438,8 +2541,8 @@ elif [ ! -f "$CONFIG" ]; then
     FRESH=1
     log "writing $CONFIG"
     if [ "$IPV6" = auto ]; then
-        log "detecting IPv6 (this briefly tests one address of the prefix)"
-        ipv6_conf=$("$BIN" detect-ipv6) || { warn "IPv6 detection failed; using none"; ipv6_conf='ipv6_mode = "none"'; }
+        log "detecting IPv6 (may briefly test one address of the prefix)"
+        ipv6_conf=$("$BIN" detect-ipv6) || die "IPv6 detection failed; check iproute2 or choose --ipv6 none, snat or subnet explicitly"
     elif [ "$IPV6" = subnet ]; then
         ipv6_conf=$(printf 'ipv6_mode = "subnet"\nipv6_prefix = "%s"\nipv6_ndp_uplink = "%s"' "$IPV6_PREFIX" "$IPV6_UPLINK")
         if [ -n "$IPV6_POOL" ]; then
@@ -2478,6 +2581,10 @@ else
     log "keeping existing $CONFIG"
 fi
 configure_existing_ipv6_network || die "could not safely configure the existing IPv6 network"
+if [ "$IPV6" = auto ] && grep -Eq '^[[:space:]]*ipv6_mode[[:space:]]*=[[:space:]]*"none"' "$CONFIG" \
+    && ip -6 route show default | grep ' dev ' >/dev/null; then
+    warn "Host has an IPv6 default route but automatic guest IPv6 allocation is disabled. Check runman-agent doctor and verify provider addresses before using --ipv6-pool."
+fi
 configure_image_base_url || die "could not safely configure the Rust image feed"
 # Tokens are only ever issued by the platform; none means standalone mode.
 if [ -n "$TOKEN" ]; then
