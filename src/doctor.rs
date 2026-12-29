@@ -59,13 +59,17 @@ pub async fn report(config: &Config) -> Result<Value> {
         let net = &config.network;
         let bridge_args = ["link", "show", "dev", &net.bridge];
         let nft_args = ["list", "table", "inet", &net.nft_table];
-        let (bridge, nft_table) =
-            tokio::join!(succeeds("ip", &bridge_args), succeeds("nft", &nft_args),);
+        let (bridge, nft_table, ipv6_warnings) = tokio::join!(
+            succeeds("ip", &bridge_args),
+            succeeds("nft", &nft_args),
+            crate::detect::ipv6_warnings(net),
+        );
         json!({
             "bridge_present": bridge,
             "nft_table_readable": nft_table,
             "ipv6_mode": net.ipv6_mode,
             "ipv6_pool_size": net.ipv6_pool.len(),
+            "ipv6_warnings": ipv6_warnings,
         })
     };
     let (node_service, platform, rfw, network) = tokio::join!(node_service, platform, rfw, network);
